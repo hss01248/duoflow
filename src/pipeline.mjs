@@ -32,22 +32,25 @@ export function hasRealLockedPlan(planText) {
 }
 
 export function detectNoQuestions(planText, replyText = '') {
-  if (/\bNO_QUESTIONS\b/i.test(replyText || '')) return true;
+  const standaloneLineRe = /^\s*(?:[-*]\s+)?NO_QUESTIONS\s*$/im;
+  if (standaloneLineRe.test(replyText || '')) return true;
   const section = extractMarkdownSection(planText, /^open\s+questions\b/i);
   if (!section) return false;
-  return /\bNO_QUESTIONS\b/i.test(section);
+  return standaloneLineRe.test(section);
 }
 
 export function detectBlockerEscalation(cwd, replyText = '') {
-  if (/\bNEED_REPLAN\b/i.test(replyText || '')) {
-    return { triggered: true, reason: 'coder_signaled_NEED_REPLAN' };
-  }
   const blockerPath = path.join(cwd, '.ai', 'blocker.md');
   if (fs.existsSync(blockerPath)) {
-    const content = fs.readFileSync(blockerPath, 'utf8').trim();
+    const content = fs.readFileSync(blockerPath, 'utf8').replace(/<!--[\s\S]*?-->/g, '').trim();
     if (content.length > 0) {
       return { triggered: true, reason: 'coder_wrote_blocker_md' };
     }
+  }
+  // Only honor an explicit standalone directive line, never inline prose like "无 `NEED_REPLAN`"
+  const standaloneReplanRe = /^\s*NEED_REPLAN(?:\s*:\s*\S.*)?\s*$/m;
+  if (standaloneReplanRe.test(replyText || '')) {
+    return { triggered: true, reason: 'coder_signaled_NEED_REPLAN' };
   }
   return { triggered: false, reason: null };
 }

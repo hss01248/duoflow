@@ -23,7 +23,7 @@ import {
 } from '../src/archive.mjs';
 import { classifyError, createTypedError } from '../src/retry.mjs';
 import { stripStatusPrefix } from '../src/runners/orca.mjs';
-import { runPipeline } from '../src/pipeline.mjs';
+import { detectBlockerEscalation, detectNoQuestions, runPipeline } from '../src/pipeline.mjs';
 
 function makeTempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepflow-test-'));
@@ -731,7 +731,7 @@ test('pipeline: active NEED_REPLAN + ROLLBACK_AND_REPLAN cleanly resets broken e
           fs.appendFileSync(path.join(dir, 'app.js'), '// BROKEN_ARCHITECTURE\n', 'utf8');
           fs.writeFileSync(path.join(dir, 'stray-bad-file.js'), 'broken\n', 'utf8');
           fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Target interface is immutable.\n', 'utf8');
-          return { sessionId: 's_bad', text: 'Hit conflict, NEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
+          return { sessionId: 's_bad', text: 'Hit conflict\nNEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
         }
         if (opts.title.startsWith('DeepFlow replan-resume')) {
           // Verify rollback happened BEFORE fresh coder ran, while .ai/plan.md survived!
@@ -815,7 +815,7 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
         if (opts.title.startsWith('DeepFlow refine-ask')) {
           return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        return { sessionId: 's_impl', text: 'Missing STRIPE_KEY, NEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
+        return { sessionId: 's_impl', text: 'Missing STRIPE_KEY\nNEED_REPLAN: missing key', durationSec: 1, usage: { total_tokens: 10 } };
       },
       agy: async (opts) => {
         if (opts.schemaName === 'replan-decision-1') {
@@ -1060,6 +1060,36 @@ test('pipeline: non-retryable auth/quota error fails fast with zero retries', as
 
     assert.equal(implCalls, 1, 'non-retryable error MUST NOT retry');
     assert.equal(orca.calls.at(-1).unread, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('detectBlockerEscalation and detectNoQuestions ignore negated inline prose (no false positives)', () => {
+  const dir = makeTempGitRepo();
+  try {
+    // False-positive traps from real runs: negated inline prose must NOT trigger
+    assert.equal(
+      detectBlockerEscalation(dir, '已完成全部 18 项实现，未写入 blocker（无 `NEED_REPLAN`）。').triggered,
+      false,
+    );
+    assert.equal(
+      detectBlockerEscalation(dir, 'All checks passed; no NEED_REPLAN required.').triggered,
+      false,
+    );
+    assert.equal(
+      detectNoQuestions('', 'I still have open questions, so not NO_QUESTIONS yet.').valueOf(),
+      false,
+    );
+
+    // True positives: standalone directive line or non-empty .ai/blocker.md
+    assert.equal(detectBlockerEscalation(dir, 'Hit immutable API\nNEED_REPLAN').triggered, true);
+    assert.equal(detectBlockerEscalation(dir, 'NEED_REPLAN: interface mismatch').triggered, true);
+    assert.equal(detectNoQuestions('', 'Looks clear.\nNO_QUESTIONS\n'), true);
+
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Real blocker details\n', 'utf8');
+    assert.equal(detectBlockerEscalation(dir, 'Stopped due to blocker').triggered, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

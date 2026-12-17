@@ -135,7 +135,7 @@ export const PROMPTS = {
       'Check interface signatures, edge cases, error handling, concurrency/performance bottlenecks, and missing implementation details.',
       'Update ONLY the `## Open Questions (Q&A)` section of `.ai/plan.md` (do NOT modify any business code).',
       'Keep existing `[RESOLVED]` items intact; only add genuinely important, concrete engineering questions or refinements.',
-      'If the plan is already clear, complete, and ready to implement without further clarification, add `- NO_QUESTIONS` under `## Open Questions (Q&A)` and include `NO_QUESTIONS` in your final reply.',
+      'If the plan is already clear, complete, and ready to implement without further clarification, add `- NO_QUESTIONS` under `## Open Questions (Q&A)` and output `NO_QUESTIONS` on its own line (do NOT write that token if you still have open questions).',
     ].join(' ');
   },
 
@@ -157,7 +157,7 @@ export const PROMPTS = {
     return [
       'Read `.ai/plan.md` and strictly implement every item in `## Locked Plan`.',
       'Follow existing repository conventions and formatting. Do not touch unrelated files or leave placeholder TODOs.',
-      'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.ai/blocker.md` and include `NEED_REPLAN` in your final reply so Neo can revise the plan.',
+      'If you hit any condition in `## Replan Triggers` or discover a fundamental mismatch between the plan and actual codebase (missing API, incompatible constraint, required scope expansion), DO NOT hack around it or weaken tests—write the exact blocker facts to `.ai/blocker.md` and put `NEED_REPLAN` on its own standalone line so Neo can revise the plan. When completing normally, do NOT create `.ai/blocker.md` and do NOT mention the token `NEED_REPLAN` in your summary.',
       'Run relevant local checks if helpful and ensure your changes compile cleanly.',
     ].join(' ');
   },
@@ -167,7 +167,7 @@ export const PROMPTS = {
       `Verification failed after ${stageLabel} (auto-fix attempt ${attempt}/${maxRetries}).`,
       'Read `.ai/verify-error.log` and `.ai/plan.md`, diagnose the root cause, and fix the code so verification passes.',
       'Do not weaken tests or bypass checks unless the plan explicitly says to.',
-      'If the failure proves an assumption in `.ai/plan.md` is invalid, write the concrete root cause to `.ai/blocker.md` and include `NEED_REPLAN` in your reply instead of hacking around it.',
+      'If the failure proves an assumption in `.ai/plan.md` is invalid, write the concrete root cause to `.ai/blocker.md` and put `NEED_REPLAN` on its own line instead of hacking around it. When fixed normally, do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
 
@@ -192,7 +192,7 @@ export const PROMPTS = {
       'You are starting a FRESH coding session.',
       'Read `.ai/plan.md` (updated `## Locked Plan` and `## Replan Log`) and `.ai/replan-handoff.md`.',
       'Implement the revised plan cleanly so all verification commands pass.',
-      'If another fundamental blocker arises, write it to `.ai/blocker.md` and reply with `NEED_REPLAN`.',
+      'If another fundamental blocker arises, write it to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
 
@@ -235,7 +235,7 @@ export const PROMPTS = {
       'Read `.ai/review-1.md` and `.ai/plan.md`.',
       'Fix all Blocking Issues and worthwhile Recommended Improvements listed in `.ai/review-1.md`.',
       'Keep changes minimal, clean, and consistent with existing code style.',
-      'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and include `NEED_REPLAN` in your reply.',
+      'If any requested fix conflicts fundamentally with `.ai/plan.md` or codebase constraints, write the conflict to `.ai/blocker.md` and put `NEED_REPLAN` on its own line. Otherwise do NOT mention `NEED_REPLAN`.',
     ].join(' ');
   },
 
