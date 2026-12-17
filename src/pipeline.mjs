@@ -79,7 +79,7 @@ function summarizeUsage(steps) {
 function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
   const { neoTokens, coderTokens, totalSec } = summarizeUsage(state.steps);
   const lines = [
-    '# DeepFlow Run Summary',
+    '# DuoFlow Run Summary',
     '',
     `- **Status**: \`${state.status}\``,
     `- **Started**: ${formatLocalTime(state.startedAt, { withOffset: true })}`,
@@ -134,7 +134,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
 }
 
 /**
- * Run the deterministic 6-stage DeepFlow pipeline.
+ * Run the deterministic 6-stage DuoFlow pipeline.
  * All external tools are injected via `deps` so tests can mock every stage deterministically.
  */
 export async function runPipeline({
@@ -171,7 +171,7 @@ export async function runPipeline({
     state.replanCount = state.replanCount || 0;
     state.replans = state.replans || [];
     saveState(cwd, state);
-    logger.step(`Resuming DeepFlow from checkpoint (${state.completedSteps.length} steps already done)`);
+    logger.step(`Resuming DuoFlow from checkpoint (${state.completedSteps.length} steps already done)`);
   } else {
     cleanStaleRunArtifacts(cwd);
     const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
@@ -205,7 +205,7 @@ export async function runPipeline({
       unread,
     });
     if (typeof orca.renameCurrentTerminal === 'function') {
-      const tabTitle = tag ? `${icon} [${tag}] DeepFlow` : `${icon} DeepFlow`;
+      const tabTitle = tag ? `${icon} [${tag}] DuoFlow` : `${icon} DuoFlow`;
       orca.renameCurrentTerminal(tabTitle);
     }
   };
@@ -220,7 +220,7 @@ export async function runPipeline({
     syncOrcaBadge({
       icon,
       tag: inferredTag,
-      comment: `DeepFlow ${comment}`,
+      comment: `DuoFlow ${comment}`,
       workspaceStatus: 'in-progress',
     });
   };
@@ -243,7 +243,7 @@ export async function runPipeline({
         syncOrcaBadge({
           icon: '⏳',
           tag: `重试 ${nextAttempt}/${maxRetries}`,
-          comment: `DeepFlow ⏳ Neo 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
+          comment: `DuoFlow ⏳ Neo 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
           workspaceStatus: 'in-progress',
         });
       },
@@ -294,7 +294,7 @@ export async function runPipeline({
         syncOrcaBadge({
           icon: '⏳',
           tag: `重试 ${nextAttempt}/${maxRetries}`,
-          comment: `DeepFlow ⏳ DeepSeek 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
+          comment: `DuoFlow ⏳ DeepSeek 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
           workspaceStatus: 'in-progress',
         });
       },
@@ -384,7 +384,7 @@ export async function runPipeline({
     syncOrcaBadge({
       icon: '🔁',
       tag: `Replan ${replanNum}/${config.maxReplans}`,
-      comment: `DeepFlow 🔁 遇阻回弹 Neo 动态重规划 (${replanNum}/${config.maxReplans})`,
+      comment: `DuoFlow 🔁 遇阻回弹 Neo 动态重规划 (${replanNum}/${config.maxReplans})`,
       workspaceStatus: 'in-progress',
     });
 
@@ -485,7 +485,7 @@ export async function runPipeline({
     syncOrcaBadge({
       icon: '🔁',
       tag: 'Replan重试',
-      comment: `DeepFlow 🔁 DeepSeek 新会话按修订计划重试 (${stageLabel})`,
+      comment: `DuoFlow 🔁 DeepSeek 新会话按修订计划重试 (${stageLabel})`,
       workspaceStatus: 'in-progress',
     });
 
@@ -494,7 +494,7 @@ export async function runPipeline({
       sessionKey,
       prompt: PROMPTS.coderResumeAfterReplan({ stageLabel, decision }),
       initialSessionId: null,
-      title: `DeepFlow replan-resume #${replanNum} (${stageLabel})`,
+      title: `DuoFlow replan-resume #${replanNum} (${stageLabel})`,
     });
     return freshRes;
   };
@@ -568,7 +568,7 @@ export async function runPipeline({
         syncOrcaBadge({
           icon: '⚠️',
           tag: `修验 ${attempt + 1}/${config.maxVerifyRetries}`,
-          comment: `DeepFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
+          comment: `DuoFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
           workspaceStatus: 'in-progress',
         });
 
@@ -577,7 +577,7 @@ export async function runPipeline({
           sessionKey,
           prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
           initialSessionId: state.sessions[sessionKey] || null,
-          title: `DeepFlow verify-fix (${stageLabel} #${attempt + 1})`,
+          title: `DuoFlow verify-fix (${stageLabel} #${attempt + 1})`,
         });
         lastCoderRes = fixRes;
 
@@ -650,7 +650,7 @@ export async function runPipeline({
           stageLabel: askStep,
           prompt: PROMPTS.coderRefine(round, config.maxRefineRounds),
           initialSessionId: null,
-          title: `DeepFlow refine-ask #${round}`,
+          title: `DuoFlow refine-ask #${round}`,
         });
         const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const noQuestions = detectNoQuestions(planText, res.text);
@@ -711,7 +711,7 @@ export async function runPipeline({
         stageLabel: 'implement',
         sessionKey: 'coderImpl',
         initialPrompt: PROMPTS.coderImplement(),
-        initialTitle: 'DeepFlow implement',
+        initialTitle: 'DuoFlow implement',
         rollbackRef: state.baseCommit,
         canSafeRollback: Boolean(state.baseCommit && !state.startedDirty),
       });
@@ -744,7 +744,7 @@ export async function runPipeline({
         stageLabel: 'self_review',
         sessionKey: 'coderImpl',
         initialPrompt: PROMPTS.coderSelfReviewFresh(),
-        initialTitle: 'DeepFlow self-review (fresh)',
+        initialTitle: 'DuoFlow self-review (fresh)',
         forceFreshInitial: true,
         rollbackRef: state.baseCommit,
         canSafeRollback: false,
@@ -834,7 +834,7 @@ export async function runPipeline({
           stageLabel: 'fix_1',
           sessionKey: 'coderFix1',
           initialPrompt: PROMPTS.coderFixAudit1(),
-          initialTitle: 'DeepFlow fix-1',
+          initialTitle: 'DuoFlow fix-1',
           rollbackRef: state.checkpoints.cp1,
           canSafeRollback: Boolean(state.checkpoints.cp1),
         });
@@ -937,7 +937,7 @@ export async function runPipeline({
           stageLabel: 'fix_2',
           sessionKey: 'coderFix2',
           initialPrompt: PROMPTS.coderFixAudit2(),
-          initialTitle: 'DeepFlow fix-2 (final)',
+          initialTitle: 'DuoFlow fix-2 (final)',
           rollbackRef: state.checkpoints.cp2,
           canSafeRollback: Boolean(state.checkpoints.cp2),
         });
@@ -987,7 +987,7 @@ export async function runPipeline({
           stageLabel: 'report',
           prompt: PROMPTS.coderGenerateReport(),
           initialSessionId: null,
-          title: 'DeepFlow report',
+          title: 'DuoFlow report',
           timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });
         if (!fs.existsSync(reportPath)) {
@@ -1055,15 +1055,15 @@ export async function runPipeline({
 
     const finalVerdict = state.audit2Verdict || state.audit1Verdict || 'DONE';
     const doneComment = formalReportPath
-      ? `✅ DeepFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
-      : `✅ DeepFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
+      ? `✅ DuoFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
+      : `✅ DuoFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
     syncOrcaBadge({
       icon: '✅',
       comment: doneComment,
       workspaceStatus: 'in-review',
       unread: true,
     });
-    logger.ok(`DeepFlow completed! Summary written to ${summaryPath}`);
+    logger.ok(`DuoFlow completed! Summary written to ${summaryPath}`);
 
     return {
       state,
@@ -1084,12 +1084,12 @@ export async function runPipeline({
     const label = err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
     syncOrcaBadge({
       icon: err.circuitBroken ? '⛔' : '❌',
-      comment: `${label} (${state.currentStep || 'init'}) · 运行 deepflow --resume 续跑`,
+      comment: `${label} (${state.currentStep || 'init'}) · 运行 duoflow --resume 续跑`,
       workspaceStatus: 'in-progress',
       unread: true,
     });
     logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
-    logger.info('Fix the issue and run `deepflow --resume` to continue from this checkpoint.');
+    logger.info('Fix the issue and run `duoflow --resume` to continue from this checkpoint.');
     throw err;
   }
 }

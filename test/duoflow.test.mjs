@@ -26,7 +26,7 @@ import { stripStatusPrefix } from '../src/runners/orca.mjs';
 import { detectBlockerEscalation, detectNoQuestions, runPipeline } from '../src/pipeline.mjs';
 
 function makeTempGitRepo() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepflow-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-test-'));
   execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
   execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
@@ -157,7 +157,7 @@ test('extractVerifyCommandsFromPlan and detectProjectVerifyCommands work by prio
   const skipPlan = '## Verify Commands\n```sh\nnone\n```\n';
   assert.deepEqual(extractVerifyCommandsFromPlan(skipPlan), []);
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepflow-detect-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-detect-'));
   try {
     fs.writeFileSync(
       path.join(dir, 'package.json'),
@@ -222,18 +222,18 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
         opencodeCalls.push(opts);
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 'ses_ref1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 100 } };
         }
-        if (opts.title === 'DeepFlow implement') {
+        if (opts.title === 'DuoFlow implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const mul = (a, b) => a * b;\n', 'utf8');
           return { sessionId: 'ses_impl', text: 'implemented', durationSec: 2, usage: { total_tokens: 200 } };
         }
-        if (opts.title.startsWith('DeepFlow self-review')) {
+        if (opts.title.startsWith('DuoFlow self-review')) {
           assert.equal(opts.sessionId, null, 'self-review MUST use a fresh session');
           return { sessionId: 'ses_self', text: 'looks clean', durationSec: 1, usage: { total_tokens: 150 } };
         }
-        if (opts.title === 'DeepFlow report') {
+        if (opts.title === 'DuoFlow report') {
           fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# 开发报告\n\n## 1. 背景与目标\nAdd multiply\n', 'utf8');
           return { sessionId: 'ses_report', text: 'report written', durationSec: 1, usage: { total_tokens: 90 } };
         }
@@ -292,7 +292,7 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
     assert.equal(stripStatusPrefix('✅ ⏳ [5/6] gallery-notes'), 'gallery-notes');
     assert.ok(orca.calls.some((c) => c.displayName === '⏳ [3/6] demo-wt'));
     assert.ok(orca.calls.some((c) => c.displayName === '🔍 [5/6] demo-wt'));
-    assert.ok(orca.renames.some((t) => t === '⏳ [3/6] DeepFlow'));
+    assert.ok(orca.renames.some((t) => t === '⏳ [3/6] DuoFlow'));
     const lastOrca = orca.calls.at(-1);
     assert.equal(lastOrca.displayName, '✅ demo-wt');
     assert.equal(lastOrca.workspaceStatus, 'in-review');
@@ -389,19 +389,19 @@ test('pipeline: verify retry + RE_REVIEW triggers incremental Audit 2 and Fix 2'
       },
       opencode: async (opts) => {
         seenSessionIds.push({ title: opts.title, sessionId: opts.sessionId });
-        if (opts.title === 'DeepFlow implement') {
+        if (opts.title === 'DuoFlow implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), 'export const div = (a, b) => a / b;\n', 'utf8');
           return { sessionId: 'ses_impl_1', text: 'impl', durationSec: 1, usage: { total_tokens: 100 } };
         }
-        if (opts.title.startsWith('DeepFlow verify-fix')) {
+        if (opts.title.startsWith('DuoFlow verify-fix')) {
           assert.equal(opts.sessionId, 'ses_impl_1', 'verify-fix should reuse implementation session');
           return { sessionId: 'ses_impl_1', text: 'fixed verify', durationSec: 1, usage: { total_tokens: 80 } };
         }
-        if (opts.title === 'DeepFlow fix-1') {
+        if (opts.title === 'DuoFlow fix-1') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// guard zero\n', 'utf8');
           return { sessionId: 'ses_fix1', text: 'fixed audit 1', durationSec: 1, usage: { total_tokens: 120 } };
         }
-        if (opts.title === 'DeepFlow fix-2 (final)') {
+        if (opts.title === 'DuoFlow fix-2 (final)') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// final polish\n', 'utf8');
           return { sessionId: 'ses_fix2', text: 'polished', durationSec: 1, usage: { total_tokens: 90 } };
         }
@@ -456,7 +456,7 @@ test('pipeline: circuit breaker pauses cleanly and --resume skips completed step
           ? { ok: true, skipped: false, results: [] }
           : { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] },
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           refineCalls += 1;
           return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 50 } };
         }
@@ -566,10 +566,10 @@ test('pipeline: reportDir publishes formal report and non-fatal report error fal
       logger,
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow report')) {
+        if (opts.title.startsWith('DuoFlow report')) {
           throw new Error('simulated transient network error during report');
         }
         fs.appendFileSync(path.join(dir, 'app.js'), `// ${opts.title}\n`, 'utf8');
@@ -638,18 +638,18 @@ test('pipeline: passive verify exhaustion escalates to Neo PATCH_PLAN and resume
           ? { ok: true, skipped: false, results: [] }
           : { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] },
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DeepFlow implement') {
+        if (opts.title === 'DuoFlow implement') {
           fs.appendFileSync(path.join(dir, 'app.js'), '// initial attempt\n', 'utf8');
           return { sessionId: 'ses_stuck', text: 'implemented', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow verify-fix')) {
+        if (opts.title.startsWith('DuoFlow verify-fix')) {
           assert.equal(opts.sessionId, 'ses_stuck');
           return { sessionId: 'ses_stuck', text: 'still failing', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow replan-resume')) {
+        if (opts.title.startsWith('DuoFlow replan-resume')) {
           resumeSessionPassed = opts.sessionId;
           fs.appendFileSync(path.join(dir, 'app.js'), '// fixed after replan\n', 'utf8');
           return { sessionId: 'ses_fresh_after_replan', text: 'fixed cleanly', durationSec: 1, usage: { total_tokens: 10 } };
@@ -723,17 +723,17 @@ test('pipeline: active NEED_REPLAN + ROLLBACK_AND_REPLAN cleanly resets broken e
       logger,
       verify: async () => ({ ok: true, skipped: false, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DeepFlow implement') {
+        if (opts.title === 'DuoFlow implement') {
           // Simulate DeepSeek writing broken code + stray untracked file, then realizing assumption is wrong
           fs.appendFileSync(path.join(dir, 'app.js'), '// BROKEN_ARCHITECTURE\n', 'utf8');
           fs.writeFileSync(path.join(dir, 'stray-bad-file.js'), 'broken\n', 'utf8');
           fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Target interface is immutable.\n', 'utf8');
           return { sessionId: 's_bad', text: 'Hit conflict\nNEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow replan-resume')) {
+        if (opts.title.startsWith('DuoFlow replan-resume')) {
           // Verify rollback happened BEFORE fresh coder ran, while .ai/plan.md survived!
           assert.ok(!fs.existsSync(path.join(dir, 'stray-bad-file.js')), 'stray file must be removed by rollback');
           assert.ok(
@@ -812,7 +812,7 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
       logger,
       verify: async () => ({ ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
         return { sessionId: 's_impl', text: 'Missing STRIPE_KEY\nNEED_REPLAN: missing key', durationSec: 1, usage: { total_tokens: 10 } };
@@ -825,7 +825,7 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
               decision: 'ABORT_TO_HUMAN',
               root_cause: 'Missing required STRIPE_TEST_KEY environment variable',
               scope_changed: false,
-              handoff_note: 'Configure STRIPE_TEST_KEY and run deepflow --resume',
+              handoff_note: 'Configure STRIPE_TEST_KEY and run duoflow --resume',
             },
             conversationId: 'c_abort',
             durationSec: 1,
@@ -901,10 +901,10 @@ test('pipeline: hard timeout resumes same opencode session instead of aborting o
       sleep: async () => {},
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow implement')) {
+        if (opts.title.startsWith('DuoFlow implement')) {
           implCalls += 1;
           if (implCalls === 1) {
             if (opts.onSessionId) opts.onSessionId('ses_big_gallery');
@@ -970,10 +970,10 @@ test('pipeline: repeated idle stall retries same session first, then switches to
       sleep: async () => {},
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow implement')) {
+        if (opts.title.startsWith('DuoFlow implement')) {
           seenSessions.push(opts.sessionId);
           if (seenSessions.length === 1) {
             if (opts.onSessionId) opts.onSessionId('ses_stalled');
@@ -1043,10 +1043,10 @@ test('pipeline: non-retryable auth/quota error fails fast with zero retries', as
       sleep: async () => {},
       verify: async () => ({ ok: true, skipped: true, results: [] }),
       opencode: async (opts) => {
-        if (opts.title.startsWith('DeepFlow refine-ask')) {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
           return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title.startsWith('DeepFlow implement')) {
+        if (opts.title.startsWith('DuoFlow implement')) {
           implCalls += 1;
           throw new Error('opencode exited with code 1: 401 Unauthorized - invalid api key');
         }

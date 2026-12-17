@@ -1,4 +1,4 @@
-export const PLAN_TEMPLATE = `# DeepFlow Task Plan
+export const PLAN_TEMPLATE = `# DuoFlow Task Plan
 
 ## Goal
 <!-- Describe the feature, deep bug, or performance optimization goal -->
@@ -114,7 +114,7 @@ export const PROMPTS = {
       'Whenever an interactive question tool (`question`, `ask_question`, `AskUserQuestion`, or `ask_user_question`) is available in your session, you MUST use it to present each round as interactive multiple-choice cards (recommended option first with `(Recommended)`) rather than plain-text lists.',
       'Once I confirm everything is aligned, write the final structured plan to `.ai/plan.md` with exact headings:',
       '`## Goal`, `## Scope & Files`, `## Approach`, `## Replan Triggers`, `## Verify Commands` (include concrete local build/test commands in a fenced code block), `## Open Questions (Q&A)`, and `## Locked Plan`.',
-      'Do NOT modify business source code yet. After writing `.ai/plan.md`, tell me I can exit to hand off to DeepFlow.',
+      'Do NOT modify business source code yet. After writing `.ai/plan.md`, tell me I can exit to hand off to DuoFlow.',
     ].join(' ');
     return taskHint ? `${base}\n\nInitial task: ${taskHint}` : base;
   },

@@ -1,10 +1,22 @@
 {
-  "name": "deepflow-harness",
+  "name": "duoflow",
   "version": "0.1.0",
-  "description": "Deterministic Antigravity (Neo) + OpenCode (DeepSeek) coding workflow harness with Orca integration",
+  "description": "Cross-provider deterministic dual-model AI coding orchestrator for Orca (frontier planner/auditor + fast coder)",
+  "license": "MIT",
+  "keywords": [
+    "ai-coding",
+    "agentic-workflow",
+    "orchestrator",
+    "orca",
+    "antigravity",
+    "opencode",
+    "deepseek",
+    "multi-model",
+    "cli"
+  ],
   "type": "module",
   "bin": {
-    "deepflow": "./bin/deepflow.mjs"
+    "duoflow": "./bin/duoflow.mjs"
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
@@ -12,6 +24,5 @@
   },
   "engines": {
     "node": ">=20.0.0"
-  },
-  "private": true
+  }
 }

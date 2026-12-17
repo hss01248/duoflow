@@ -109,7 +109,7 @@ export function createOrcaClient({ cwd, logger } = {}) {
       const res = run(['terminal', 'rename', '--terminal', handle, '--title', title.slice(0, 60), '--json']);
       return res.ok;
     },
-    spawnManagedTerminal({ title = 'DeepFlow', command }) {
+    spawnManagedTerminal({ title = 'DuoFlow', command }) {
       if (!bin) {
         throw new Error('Orca CLI not found. Cannot spawn managed Orca terminal.');
       }

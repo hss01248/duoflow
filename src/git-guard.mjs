@@ -51,7 +51,7 @@ export function createCheckpoint(cwd, label) {
   if (!staged || !staged.trim()) {
     return getHeadCommit(cwd);
   }
-  git(cwd, ['commit', '--no-verify', '-m', `chore(deepflow-wip): ${label}`]);
+  git(cwd, ['commit', '--no-verify', '-m', `chore(duoflow-wip): ${label}`]);
   return getHeadCommit(cwd);
 }
 

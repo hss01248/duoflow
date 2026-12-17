@@ -36,7 +36,7 @@ function parseArgs(argv) {
     archive: undefined,
     reportDir: undefined,
     slug: undefined,
-    title: 'DeepFlow',
+    title: 'DuoFlow',
   };
 
   const positionals = [];
@@ -83,16 +83,16 @@ function parseArgs(argv) {
 
 function printHelp() {
   console.log(`
-DeepFlow - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
+DuoFlow - Antigravity (Neo) + OpenCode (DeepSeek) Deterministic Harness for Orca
 
 USAGE
-  deepflow                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
-  deepflow --from-plan            Run full autonomous loop starting from existing .ai/plan.md
-  deepflow --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
-  deepflow --resume               Resume from last .ai/state.json checkpoint
-  deepflow --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
-  deepflow --init-plan            Scaffold a standard .ai/plan.md state-machine template
-  deepflow --status               Show current .ai/state.json progress
+  duoflow                        Interactive agy (grill-me) -> auto-handoff when .ai/plan.md exists
+  duoflow --from-plan            Run full autonomous loop starting from existing .ai/plan.md
+  duoflow --task "<prompt>"      Run full autonomous loop from scratch (Neo writes .ai/plan.md)
+  duoflow --resume               Resume from last .ai/state.json checkpoint
+  duoflow --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
+  duoflow --init-plan            Scaffold a standard .ai/plan.md state-machine template
+  duoflow --status               Show current .ai/state.json progress
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -106,7 +106,7 @@ OPTIONS
   --max-retries <n>               Max automatic retries on retryable transient/timeout errors (default: 2)
   --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
   --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
-  --keep-wip                      Keep temporary deepflow-wip commits instead of soft-resetting
+  --keep-wip                      Keep temporary duoflow-wip commits instead of soft-resetting
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
   --no-report-dir                 Skip writing distilled report into formal docs dir
@@ -134,7 +134,7 @@ function buildSpawnCommand(argv) {
     }
     filtered.push(argv[i]);
   }
-  return ['deepflow', ...filtered.map(quoteForShell)].join(' ');
+  return ['duoflow', ...filtered.map(quoteForShell)].join(' ');
 }
 
 async function main() {
@@ -209,7 +209,7 @@ async function main() {
     const command = buildSpawnCommand(argv);
     const res = orca.spawnManagedTerminal({ title: opts.title, command });
     orca.setWorktreeStatus({
-      comment: 'DeepFlow 已在托管终端启动...',
+      comment: 'DuoFlow 已在托管终端启动...',
       workspaceStatus: 'in-progress',
     });
     console.log(JSON.stringify({ spawned: true, command, terminal: res?.result || res }, null, 2));
@@ -225,34 +225,34 @@ async function main() {
     const baseName = st?.originalDisplayName ? stripStatusPrefix(st.originalDisplayName) : '';
     orca.setWorktreeStatus({
       displayName: baseName ? `⏸️ ${baseName}` : undefined,
-      comment: '⏸️ DeepFlow 已手动暂停 · 运行 deepflow --resume 续跑',
+      comment: '⏸️ DuoFlow 已手动暂停 · 运行 duoflow --resume 续跑',
       workspaceStatus: 'in-progress',
     });
-    orca.renameCurrentTerminal('⏸️ DeepFlow');
+    orca.renameCurrentTerminal('⏸️ DuoFlow');
     process.exit(130);
   };
   process.once('SIGINT', handleManualInterrupt);
 
-  // Interactive grill-me -> auto-handoff mode (when invoked as bare `deepflow`)
+  // Interactive grill-me -> auto-handoff mode (when invoked as bare `duoflow`)
   let mode = 'from-plan';
   if (opts.resume) {
     mode = 'resume';
   } else if (opts.fromPlan) {
     const planPath = path.join(cwd, '.ai', 'plan.md');
     if (!fs.existsSync(planPath)) {
-      throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `deepflow --init-plan` or align in chat first.');
+      throw new Error('Cannot run --from-plan: .ai/plan.md does not exist. Run `duoflow --init-plan` or align in chat first.');
     }
     mode = 'from-plan';
   } else if (opts.task) {
     mode = 'task';
   } else {
-    // Bare `deepflow`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
+    // Bare `duoflow`: launch interactive agy (grill-me), then auto-handoff once .ai/plan.md exists
     ensureAiDir(cwd);
     const planPath = path.join(cwd, '.ai', 'plan.md');
     const prevMtime = fs.existsSync(planPath) ? fs.statSync(planPath).mtimeMs : 0;
-    logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start DeepFlow.');
+    logger.step('Stage A: Launching interactive Antigravity (grill-me). Exit agy after writing .ai/plan.md to start DuoFlow.');
     orca.setWorktreeStatus({
-      comment: 'DeepFlow [阶段A] agy grill-me 需求对齐中...',
+      comment: 'DuoFlow [阶段A] agy grill-me 需求对齐中...',
       workspaceStatus: 'in-progress',
     });
 
@@ -289,6 +289,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error(`\n[DeepFlow Error] ${err.message}`);
+  console.error(`\n[DuoFlow Error] ${err.message}`);
   process.exitCode = 1;
 });
