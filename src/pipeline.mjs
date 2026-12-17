@@ -22,6 +22,7 @@ import {
   publishFormalReport,
 } from './archive.mjs';
 import { withSmartRetry } from './retry.mjs';
+import { stripStatusPrefix } from './runners/orca.mjs';
 
 export function hasRealLockedPlan(planText) {
   const section = extractMarkdownSection(planText, /^locked\s+plan$/i);
@@ -179,13 +180,46 @@ export async function runPipeline({
     saveState(cwd, state);
   }
 
+  if (!state.originalDisplayName && typeof orca.getCurrentWorktree === 'function') {
+    const wt = orca.getCurrentWorktree();
+    if (wt?.displayName) {
+      state.originalDisplayName = stripStatusPrefix(wt.displayName) || wt.displayName;
+      saveState(cwd, state);
+    }
+  }
+
+  const syncOrcaBadge = ({ icon, tag = null, comment, workspaceStatus = 'in-progress', unread } = {}) => {
+    const baseName = state.originalDisplayName ? stripStatusPrefix(state.originalDisplayName) : '';
+    const displayName = baseName
+      ? tag
+        ? `${icon} [${tag}] ${baseName}`
+        : `${icon} ${baseName}`
+      : undefined;
+    orca.setWorktreeStatus({
+      displayName,
+      comment,
+      workspaceStatus,
+      unread,
+    });
+    if (typeof orca.renameCurrentTerminal === 'function') {
+      const tabTitle = tag ? `${icon} [${tag}] DeepFlow` : `${icon} DeepFlow`;
+      orca.renameCurrentTerminal(tabTitle);
+    }
+  };
+
   const isDone = (stepName) => state.completedSteps.includes(stepName);
 
-  const setProgress = (stepName, comment) => {
+  const setProgress = (stepName, comment, { icon = '⏳', tag = null } = {}) => {
     state.currentStep = stepName;
     saveState(cwd, state);
     logger.step(`${comment}`);
-    orca.setWorktreeStatus({ comment: `DeepFlow ${comment}`, workspaceStatus: 'in-progress' });
+    const inferredTag = tag || (comment.match(/^\[([^\]]+)\]/)?.[1] ?? null);
+    syncOrcaBadge({
+      icon,
+      tag: inferredTag,
+      comment: `DeepFlow ${comment}`,
+      workspaceStatus: 'in-progress',
+    });
   };
 
   const callAgy = async ({
@@ -203,7 +237,9 @@ export async function runPipeline({
         logger.warn(
           `[RETRY ${nextAttempt}/${maxRetries}] agy (${stageLabel}) hit ${info.category}: ${info.reason} — retrying in ${Math.round(delayMs / 1000)}s`,
         );
-        orca.setWorktreeStatus({
+        syncOrcaBadge({
+          icon: '⏳',
+          tag: `重试 ${nextAttempt}/${maxRetries}`,
           comment: `DeepFlow ⏳ Neo 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
           workspaceStatus: 'in-progress',
         });
@@ -252,7 +288,9 @@ export async function runPipeline({
         logger.warn(
           `[RETRY ${nextAttempt}/${maxRetries}] opencode (${stageLabel}) hit ${info.category}: ${info.reason} — ${modeNote} in ${Math.round(delayMs / 1000)}s`,
         );
-        orca.setWorktreeStatus({
+        syncOrcaBadge({
+          icon: '⏳',
+          tag: `重试 ${nextAttempt}/${maxRetries}`,
           comment: `DeepFlow ⏳ DeepSeek 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
           workspaceStatus: 'in-progress',
         });
@@ -340,7 +378,9 @@ export async function runPipeline({
     logger.warn(
       `Escalating to Neo for bounded replan ${replanNum}/${config.maxReplans} (${stageLabel}: ${triggerReason})`,
     );
-    orca.setWorktreeStatus({
+    syncOrcaBadge({
+      icon: '🔁',
+      tag: `Replan ${replanNum}/${config.maxReplans}`,
       comment: `DeepFlow 🔁 遇阻回弹 Neo 动态重规划 (${replanNum}/${config.maxReplans})`,
       workspaceStatus: 'in-progress',
     });
@@ -439,7 +479,9 @@ export async function runPipeline({
     state.sessions[sessionKey] = null;
     saveState(cwd, state);
 
-    orca.setWorktreeStatus({
+    syncOrcaBadge({
+      icon: '🔁',
+      tag: 'Replan重试',
       comment: `DeepFlow 🔁 DeepSeek 新会话按修订计划重试 (${stageLabel})`,
       workspaceStatus: 'in-progress',
     });
@@ -520,7 +562,9 @@ export async function runPipeline({
         }
 
         totalVerifyRetries += 1;
-        orca.setWorktreeStatus({
+        syncOrcaBadge({
+          icon: '⚠️',
+          tag: `修验 ${attempt + 1}/${config.maxVerifyRetries}`,
           comment: `DeepFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
           workspaceStatus: 'in-progress',
         });
@@ -683,7 +727,7 @@ export async function runPipeline({
     // Stage 4: Objective Self-Review (Fresh DeepSeek Session) + Verify + CP1
     // =========================================================================
     if (!isDone('self_review')) {
-      setProgress('self_review', '[4/6] DeepSeek 新会话独立自审与修复');
+      setProgress('self_review', '[4/6] DeepSeek 新会话独立自审与修复', { icon: '🔍' });
       const selfDiffPath = path.join(cwd, '.ai', 'self.diff');
       git.writeDiffFile(cwd, {
         fromRef: state.baseCommit,
@@ -721,7 +765,7 @@ export async function runPipeline({
     // Stage 5: Audit 1 (Neo) + Fix 1 (DeepSeek) + Verify + CP2
     // =========================================================================
     if (!isDone('audit_1')) {
-      setProgress('audit_1', '[5/6] Neo 深度审计 #1');
+      setProgress('audit_1', '[5/6] Neo 深度审计 #1', { icon: '🔍' });
       const diffPath = path.join(cwd, '.ai', 'review-1.diff');
       git.writeDiffFile(cwd, {
         fromRef: state.baseCommit,
@@ -817,7 +861,7 @@ export async function runPipeline({
         recordStepResult(state, 'audit_2', { skipped: true, reason: 'audit1_approved' });
         saveState(cwd, state);
       } else {
-        setProgress('audit_2', '[6/6] Neo 增量终审 #2');
+        setProgress('audit_2', '[6/6] Neo 增量终审 #2', { icon: '🔍' });
         const diffPath = path.join(cwd, '.ai', 'review-2.diff');
         const hasIncrementalRefs =
           state.checkpoints.cp1 &&
@@ -934,7 +978,7 @@ export async function runPipeline({
 
     const reportPath = path.join(cwd, '.ai', 'report.md');
     if (config.report !== false && !isDone('report')) {
-      setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)');
+      setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)', { icon: '📝' });
       try {
         const res = await callOpencode({
           stageLabel: 'report',
@@ -1010,7 +1054,8 @@ export async function runPipeline({
     const doneComment = formalReportPath
       ? `✅ DeepFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
       : `✅ DeepFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
-    orca.setWorktreeStatus({
+    syncOrcaBadge({
+      icon: '✅',
       comment: doneComment,
       workspaceStatus: 'in-review',
       unread: true,
@@ -1034,7 +1079,8 @@ export async function runPipeline({
     saveState(cwd, state);
 
     const label = err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
-    orca.setWorktreeStatus({
+    syncOrcaBadge({
+      icon: err.circuitBroken ? '⛔' : '❌',
       comment: `${label} (${state.currentStep || 'init'}) · 运行 deepflow --resume 续跑`,
       workspaceStatus: 'in-progress',
       unread: true,

@@ -22,6 +22,7 @@ import {
   sanitizeSlug,
 } from '../src/archive.mjs';
 import { classifyError, createTypedError } from '../src/retry.mjs';
+import { stripStatusPrefix } from '../src/runners/orca.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
 
 function makeTempGitRepo() {
@@ -35,13 +36,22 @@ function makeTempGitRepo() {
   return dir;
 }
 
-function makeFakeOrca() {
+function makeFakeOrca(displayName = 'demo-wt') {
   const calls = [];
+  const renames = [];
   return {
     available: true,
     calls,
+    renames,
+    getCurrentWorktree() {
+      return { displayName };
+    },
     setWorktreeStatus(payload) {
       calls.push(payload);
+      return true;
+    },
+    renameCurrentTerminal(title) {
+      renames.push(title);
       return true;
     },
     spawnManagedTerminal() {
@@ -277,8 +287,14 @@ test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and 
     assert.equal(git.getHeadCommit(dir), baseHead);
     assert.ok(fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('export const mul'));
 
-    // Orca received final in-review + unread notification
+    // Orca received visible sidebar displayName badges and final in-review + unread notification
+    assert.equal(stripStatusPrefix('⏳ [3/6] gallery-notes'), 'gallery-notes');
+    assert.equal(stripStatusPrefix('✅ ⏳ [5/6] gallery-notes'), 'gallery-notes');
+    assert.ok(orca.calls.some((c) => c.displayName === '⏳ [3/6] demo-wt'));
+    assert.ok(orca.calls.some((c) => c.displayName === '🔍 [5/6] demo-wt'));
+    assert.ok(orca.renames.some((t) => t === '⏳ [3/6] DeepFlow'));
     const lastOrca = orca.calls.at(-1);
+    assert.equal(lastOrca.displayName, '✅ demo-wt');
     assert.equal(lastOrca.workspaceStatus, 'in-review');
     assert.equal(lastOrca.unread, true);
   } finally {

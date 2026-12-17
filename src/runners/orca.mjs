@@ -37,6 +37,12 @@ export function resolveOrcaBin() {
   return null;
 }
 
+const STATUS_PREFIX_RE = /^(?:(?:⏳|🔍|🔁|⚠️|✅|⛔|❌|⏸️|📝)\s*(?:\[[^\]]+\]\s*)?)+/u;
+
+export function stripStatusPrefix(name) {
+  return String(name || '').replace(STATUS_PREFIX_RE, '').trim();
+}
+
 export function createOrcaClient({ cwd, logger } = {}) {
   const bin = resolveOrcaBin();
 
@@ -66,9 +72,18 @@ export function createOrcaClient({ cwd, logger } = {}) {
   return {
     available: Boolean(bin),
     bin,
-    setWorktreeStatus({ comment, workspaceStatus, unread } = {}) {
+    getCurrentWorktree() {
+      if (!bin) return null;
+      const res = run(['worktree', 'current', '--json']);
+      if (!res.ok) return null;
+      return res.data?.result?.worktree || null;
+    },
+    setWorktreeStatus({ comment, workspaceStatus, unread, displayName } = {}) {
       if (!bin) return false;
       const args = ['worktree', 'set', '--worktree', 'active'];
+      if (typeof displayName === 'string' && displayName.trim()) {
+        args.push('--display-name', displayName.trim().slice(0, 80));
+      }
       if (typeof comment === 'string') {
         args.push('--comment', comment.slice(0, 180));
       }
@@ -85,6 +100,13 @@ export function createOrcaClient({ cwd, logger } = {}) {
       if (!res.ok && logger) {
         logger.info(`Orca status sync skipped: ${res.stderr || res.error || res.reason || 'unknown'}`);
       }
+      return res.ok;
+    },
+    renameCurrentTerminal(title) {
+      if (!bin || !title) return false;
+      const handle = process.env.ORCA_TERMINAL_HANDLE;
+      if (!handle) return false;
+      const res = run(['terminal', 'rename', '--terminal', handle, '--title', title.slice(0, 60), '--json']);
       return res.ok;
     },
     spawnManagedTerminal({ title = 'DeepFlow', command }) {

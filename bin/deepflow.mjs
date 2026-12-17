@@ -4,7 +4,7 @@ import path from 'node:path';
 import { resolveConfig } from '../src/config.mjs';
 import { createLogger, ensureAiDir, loadState } from '../src/state.mjs';
 import { PLAN_TEMPLATE, PROMPTS } from '../src/prompts.mjs';
-import { createOrcaClient } from '../src/runners/orca.mjs';
+import { createOrcaClient, stripStatusPrefix } from '../src/runners/orca.mjs';
 import { runAgyInteractive, runAgyPrint } from '../src/runners/agy.mjs';
 import { runOpencode } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
@@ -219,6 +219,19 @@ async function main() {
   const logger = createLogger(cwd);
   const orca = createOrcaClient({ cwd, logger });
   const git = createGitGuard();
+
+  const handleManualInterrupt = () => {
+    const st = loadState(cwd);
+    const baseName = st?.originalDisplayName ? stripStatusPrefix(st.originalDisplayName) : '';
+    orca.setWorktreeStatus({
+      displayName: baseName ? `⏸️ ${baseName}` : undefined,
+      comment: '⏸️ DeepFlow 已手动暂停 · 运行 deepflow --resume 续跑',
+      workspaceStatus: 'in-progress',
+    });
+    orca.renameCurrentTerminal('⏸️ DeepFlow');
+    process.exit(130);
+  };
+  process.once('SIGINT', handleManualInterrupt);
 
   // Interactive grill-me -> auto-handoff mode (when invoked as bare `deepflow`)
   let mode = 'from-plan';
