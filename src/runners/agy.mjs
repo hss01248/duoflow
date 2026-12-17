@@ -181,6 +181,14 @@ function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, ta
     let stderr = '';
     let hardTimedOut = false;
     let idleTimedOut = false;
+    const startedAt = Date.now();
+
+    const heartbeatTimer = logger
+      ? setInterval(() => {
+          const elapsed = Math.round((Date.now() - startedAt) / 1000);
+          logger.info(`  [Neo thinking... ${elapsed}s]`);
+        }, 30_000)
+      : null;
 
     let idleTimer = null;
     const resetIdleTimer = () => {
@@ -206,6 +214,7 @@ function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, ta
     const clearTimers = () => {
       if (hardTimer) clearTimeout(hardTimer);
       if (idleTimer) clearTimeout(idleTimer);
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
     };
 
     child.stdout.on('data', (chunk) => {

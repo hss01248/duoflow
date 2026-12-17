@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   createInitialState,
   ensureAiDir,
+  formatLocalTime,
   loadState,
   recordStepResult,
   saveState,
@@ -77,8 +78,8 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     '# DeepFlow Run Summary',
     '',
     `- **Status**: \`${state.status}\``,
-    `- **Started**: ${state.startedAt}`,
-    `- **Finished**: ${state.finishedAt || new Date().toISOString()}`,
+    `- **Started**: ${formatLocalTime(state.startedAt, { withOffset: true })}`,
+    `- **Finished**: ${formatLocalTime(state.finishedAt || new Date(), { withOffset: true })}`,
     `- **Total Active Model/Verify Time**: ${formatSec(totalSec)}`,
     `- **Models**: Neo=\`${state.config.neoModel}\` | Coder=\`${state.config.coderModel}\``,
     `- **Token Totals**: Neo=${neoTokens.toLocaleString()} | Coder=${coderTokens.toLocaleString()}`,
@@ -644,6 +645,9 @@ export async function runPipeline({
           summary: res.structuredOutput?.summary ?? null,
         });
         saveState(cwd, state);
+        if (res.structuredOutput?.summary) {
+          logger.info(`  [Neo refine] ${res.structuredOutput.summary}`);
+        }
         if (locked) {
           logger.ok(`Plan locked after refine round ${round}`);
           break;
@@ -752,6 +756,12 @@ export async function runPipeline({
       }
 
       logger.ok(`Audit 1 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount})`);
+      if (out.summary) {
+        logger.info(`  [Neo audit-1] ${out.summary}`);
+      }
+      for (const issue of (out.key_issues || []).slice(0, 4)) {
+        logger.info(`  [Neo issue] - ${issue}`);
+      }
       recordStepResult(state, 'audit_1', {
         runner: 'agy',
         durationSec: res.durationSec,
@@ -843,6 +853,12 @@ export async function runPipeline({
         }
 
         logger.ok(`Audit 2 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount})`);
+        if (out.summary) {
+          logger.info(`  [Neo audit-2] ${out.summary}`);
+        }
+        for (const issue of (out.key_issues || []).slice(0, 4)) {
+          logger.info(`  [Neo issue] - ${issue}`);
+        }
         recordStepResult(state, 'audit_2', {
           runner: 'agy',
           durationSec: res.durationSec,

@@ -120,12 +120,26 @@ export function recordStepResult(state, stepName, info = {}) {
   };
 }
 
+export function formatLocalTime(input = new Date(), { withOffset = false } = {}) {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return String(input || '');
+  const pad = (n) => String(n).padStart(2, '0');
+  const base = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  if (!withOffset) return base;
+  const offsetMin = -d.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? '+' : '-';
+  const absMin = Math.abs(offsetMin);
+  const offH = pad(Math.floor(absMin / 60));
+  const offM = pad(absMin % 60);
+  return `${base} (${sign}${offH}:${offM})`;
+}
+
 export function createLogger(cwd, { silent = false } = {}) {
   ensureAiDir(cwd);
   const logFile = getLogPath(cwd);
 
   const writeLine = (level, msg) => {
-    const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const ts = formatLocalTime(new Date());
     const plain = `[${ts}] [${level}] ${msg}`;
     try {
       fs.appendFileSync(logFile, `${plain}\n`, 'utf8');

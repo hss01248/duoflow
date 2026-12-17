@@ -55,6 +55,95 @@ export function resolveOpencodeBin() {
   return 'opencode';
 }
 
+function toDisplayPath(rawPath, cwd) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  if (!cwd) return rawPath.replace(/\\/g, '/');
+  try {
+    const resolved = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+    const rel = path.relative(cwd, resolved);
+    if (!rel) return '.';
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+      return rel.replace(/\\/g, '/');
+    }
+  } catch {
+    // ignore
+  }
+  return rawPath.replace(/\\/g, '/');
+}
+
+function truncateInline(str, maxLen = 100) {
+  const single = String(str || '').replace(/\s+/g, ' ').trim();
+  if (single.length <= maxLen) return single;
+  return `${single.slice(0, maxLen - 1)}…`;
+}
+
+function countLines(text) {
+  if (!text || typeof text !== 'string') return 0;
+  return text.split(/\r?\n/).length;
+}
+
+/**
+ * Format an opencode `tool_use` event into a concise human-readable line with target path/command.
+ */
+export function formatToolUseSummary(part, cwd = null) {
+  if (!part) return '';
+  const tool = part.tool || 'tool';
+  const input = part.state?.input || {};
+  const statusSuffix = part.state?.status === 'error' ? ' [ERROR]' : '';
+
+  const rawFile = input.path || input.filePath || input.file_path || input.target_file || '';
+  const displayFile = rawFile ? toDisplayPath(rawFile, cwd) : '';
+
+  if (tool === 'edit') {
+    const oldLines = countLines(input.oldString ?? input.old_string ?? '');
+    const newLines = countLines(input.newString ?? input.new_string ?? '');
+    const delta = oldLines || newLines ? ` (+${newLines}/-${oldLines} lines)` : '';
+    return `edit ${displayFile || '(file)'}${delta}${statusSuffix}`;
+  }
+
+  if (tool === 'write') {
+    const lines = countLines(input.content ?? input.text ?? '');
+    const sizeNote = lines ? ` (${lines} lines)` : '';
+    return `write ${displayFile || '(file)'}${sizeNote}${statusSuffix}`;
+  }
+
+  if (tool === 'read') {
+    const range =
+      input.offset != null || input.limit != null
+        ? ` (offset=${input.offset ?? 0}, limit=${input.limit ?? 'all'})`
+        : '';
+    return `read ${displayFile || '.'}${range}${statusSuffix}`;
+  }
+
+  if (tool === 'shell' || tool === 'bash' || tool === 'run_command') {
+    const cmd = truncateInline(input.command || input.cmd || '', 110);
+    return `shell: ${cmd || '(command)'}${statusSuffix}`;
+  }
+
+  if (tool === 'grep' || tool === 'glob' || tool === 'search' || tool === 'find') {
+    const pat = truncateInline(input.pattern || input.query || '', 60);
+    const scope = displayFile ? ` in ${displayFile}` : '';
+    return `${tool}: "${pat}"${scope}${statusSuffix}`;
+  }
+
+  const detail =
+    displayFile ||
+    truncateInline(
+      input.command || input.query || input.pattern || input.url || input.description || '',
+      90,
+    );
+  return `${tool}${detail ? `: ${detail}` : ''}${statusSuffix}`;
+}
+
+export function formatTextSnippet(text, maxLen = 140) {
+  const firstMeaningful = String(text || '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean);
+  if (!firstMeaningful) return '';
+  return truncateInline(firstMeaningful, maxLen);
+}
+
 export function parseOpencodeNdjson(stdout) {
   let sessionId = null;
   const textParts = [];
@@ -204,7 +293,12 @@ export async function runOpencode({
             }
           }
           if (logger && evt.type === 'tool_use' && evt.part?.tool) {
-            logger.info(`  [DeepSeek tool] ${evt.part.tool}`);
+            logger.info(`  [DeepSeek] ${formatToolUseSummary(evt.part, cwd)}`);
+          } else if (logger && evt.type === 'text' && evt.part?.text) {
+            const snippet = formatTextSnippet(evt.part.text);
+            if (snippet) {
+              logger.info(`  [DeepSeek msg] ${snippet}`);
+            }
           }
         } catch {
           // ignore non-json line

@@ -6,9 +6,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import { resolveConfig } from '../src/config.mjs';
-import { createLogger, loadState } from '../src/state.mjs';
+import { createLogger, formatLocalTime, loadState } from '../src/state.mjs';
 import { parseAgyJsonOutput } from '../src/runners/agy.mjs';
-import { parseOpencodeNdjson } from '../src/runners/opencode.mjs';
+import { formatTextSnippet, formatToolUseSummary, parseOpencodeNdjson } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import {
   detectProjectVerifyCommands,
@@ -78,6 +78,55 @@ test('parseOpencodeNdjson extracts sessionID, text, and token usage', () => {
   assert.equal(parsed.text, 'Hello World');
   assert.equal(parsed.toolCount, 1);
   assert.equal(parsed.usage.total_tokens, 130);
+});
+
+test('formatLocalTime and formatToolUseSummary render local timezone and rich tool details', () => {
+  const sampleDate = new Date(2026, 11, 17, 17, 48, 16);
+  assert.equal(formatLocalTime(sampleDate), '2026-12-17 17:48:16');
+  assert.match(formatLocalTime(sampleDate, { withOffset: true }), /^2026-12-17 17:48:16 \([+-]\d{2}:\d{2}\)$/);
+
+  const cwd = path.resolve('D:/repo/demo');
+  assert.equal(
+    formatToolUseSummary(
+      {
+        tool: 'edit',
+        state: {
+          status: 'completed',
+          input: {
+            path: path.join(cwd, 'src', 'NoteEditor.tsx'),
+            oldString: 'a\nb',
+            newString: 'a\nb\nc\nd',
+          },
+        },
+      },
+      cwd,
+    ),
+    'edit src/NoteEditor.tsx (+4/-2 lines)',
+  );
+  assert.equal(
+    formatToolUseSummary(
+      {
+        tool: 'write',
+        state: {
+          status: 'completed',
+          input: { path: path.join(cwd, 'src', 'parser.ts'), content: 'line1\nline2\nline3' },
+        },
+      },
+      cwd,
+    ),
+    'write src/parser.ts (3 lines)',
+  );
+  assert.equal(
+    formatToolUseSummary(
+      {
+        tool: 'shell',
+        state: { status: 'error', input: { command: 'npm test -- gallery.test.ts' } },
+      },
+      cwd,
+    ),
+    'shell: npm test -- gallery.test.ts [ERROR]',
+  );
+  assert.equal(formatTextSnippet('\n\n已完成编辑器接入\n细节略'), '已完成编辑器接入');
 });
 
 test('extractVerifyCommandsFromPlan and detectProjectVerifyCommands work by priority', () => {
