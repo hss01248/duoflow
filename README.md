@@ -1,75 +1,277 @@
 # DeepFlow Harness (for Orca)
 
 面向 **Orca + Antigravity (Neo) + OpenCode (DeepSeek 4.1 Flash)** 的确定性单任务全自动开发闭环工具。
-单任务跑成稳定黑盒后，配合 Orca 多 Worktree 即可零干扰并行推进多个复杂需求、深层 Bug 或性能优化任务。
 
-## 闭环架构
+> **核心理念**：把最贵的顶级推理额度（Antigravity Neo）花在刀刃上——需求拷打、方案定稿、遇阻重规划、独立 Diff 审计；把高吞吐的代码读写、实施、编译修复、独立自审和报告提炼交给高性价比的 OpenCode DeepSeek 4.1 Flash。先把**单任务闭环**打磨成 100% 确定性的黑盒，再用 **Orca 多 Worktree** 将这个黑盒并行复制 N 份。
 
-1. **阶段 A（人机交互对齐）**：在 Orca GUI Chat 里用 `/grill-me` 与 Neo 把需求、边界与验证标准聊透，生成结构化状态机文档 `.ai/plan.md`；或在终端直接跑 `deepflow` 交互式启动 `agy -i`。
-2. **阶段 B（全自动确定性闭环）**：在当前 Orca Worktree 的托管终端 Tab 中运行，不阻塞 GUI、不超时，并实时同步进度到 Orca 左侧边栏 Worktree 卡片：
-   - **Step 1 `plan`**：从已有 `.ai/plan.md` 开始（或根据 `--task` 由 Neo 生成）。
-   - **Step 2 `refine`（最多 2 轮，支持早停）**：DeepSeek 读代码 + `.ai/plan.md` 提工程疑问；若返回 `NO_QUESTIONS` 且 `Locked Plan` 已就绪则提前锁定，否则 Neo 回答并结构化拍板。
-   - **Step 3 `implement` + 校验熔断 + 受控动态重规划（Bounded Replan）**：DeepSeek 按 `Locked Plan` 编码 → 自动运行项目构建/检查/测试命令 → 失败时把 `.ai/verify-error.log` 喂回同一会话自动修复（默认最多 2 次）；若连修未果或 DeepSeek 触及 `## Replan Triggers` 主动举手（`NEED_REPLAN` / `.ai/blocker.md`），自动将现场打包回弹给 Neo 做三路结构化裁决（`PATCH_PLAN` 原地修订 / `ROLLBACK_AND_REPLAN` 干净回滚换路 / `ABORT_TO_HUMAN` 停机喊人，默认上限 `maxReplans=1`），并强制开全新 DeepSeek 会话按新计划重试；超限才彻底熔断并点亮 Orca 未读红点。
-   - **Step 4 `self_review`（强制新开干净会话）**：生成 `.ai/self.diff` → 不带 session ID 启新 DeepSeek 会话做独立自审修复 → 复验通过后打临时 `checkpoint-1`。
-   - **Step 5 `audit_1` + `fix_1`**：Neo 使用 `--json-schema` 审查 `base..checkpoint-1` 写入 `.ai/review-1.md` 并给出确定性 `APPROVE | RE_REVIEW` → DeepSeek 修复并复验，打 `checkpoint-2`。
-   - **Step 6 条件 `audit_2` + `fix_2`**：仅当 Audit 1 为 `RE_REVIEW` 时，Neo 只审增量 `checkpoint-1..checkpoint-2`；必要时 DeepSeek 终修。
-   - **Finalize（归档与报告）**：
-     - 默认 `git reset --soft <base>` 合并临时 WIP commits 留下干净工作区 diff；
-     - 用 DeepSeek 4.1 Flash 提炼去噪，生成人类可读的精炼开发报告 `.ai/report.md`，并**默认同步落盘到正式文档目录 `docs/dev-reports/<YYYY-MM-DD>-<slug>.md`**（随代码改动一起待审查提交；可通过 `--report-dir` 改目录或 `--no-report-dir` 关闭）；
-     - 自动将本轮全套过程文件快照归档至 `.ai/archive/<YYYYMMDD-HHMM>-<slug>/`（防下次任务覆盖、不污染 Git）；
-     - 生成 `.ai/summary.md`（含耗时与 Token 账单），并将 Orca 卡片置为 `in-review` + 未读红点提醒。
+---
 
-## 安装
+## 一、端到端完整工作流
+
+日常使用时，整套流程拆为 **阶段 A（人机交互对齐）→ 阶段 B（全自动 6 阶段确定性闭环）→ 阶段 C（报告沉淀、归档与红点提醒）**：
+
+```text
+[阶段 A：人机交互对齐 — Orca GUI Chat (Antigravity Neo)]
+  1. 在目标 Worktree 中打开 Antigravity (Neo) 对话
+  2. 运行 `/grill-me`（强制调用 Orca 交互式点选卡片，推荐项置顶）把需求、边界与验证标准聊透
+  3. 输入 `/deepflow`：
+     - Neo 将共识按状态机模板写入 `.ai/plan.md`（含 `## Replan Triggers` 与 `## Verify Commands`）
+     - 执行 `deepflow --from-plan --spawn`
+     - 通过 `orca terminal create` 在当前 Worktree 内新建托管终端 Tab "DeepFlow" 异步启动
+     - Chat 瞬间返回（零超时），你可立刻切走干别的，或开多个 Worktree 并行跑别的 `/deepflow`
+        │
+        ▼
+[阶段 B：全自动确定性状态机 — Orca 托管终端 (Node.js Harness)]
+  （每步原子落盘 `.ai/state.json` 支持断点续跑；实时回写 Orca 左侧边栏卡片进度）
+
+  Step 1  plan            校验 `.ai/plan.md`，记录基准 `baseCommit` 与 `startedDirty` 安全护栏
+        │
+  Step 2  refine          DeepSeek 读代码 + `.ai/plan.md` 提工程疑问写入 `## Open Questions (Q&A)`
+          (最多 2 轮)     ├─ 若 DeepSeek 回复 `NO_QUESTIONS` 且 `Locked Plan` 已就绪 → 提前锁定
+                          └─ 否则 Neo (`--json-schema`) 拍板定稿，更新 `## Locked Plan`
+        │
+  Step 3  implement       DeepSeek 按 `Locked Plan` 实施代码
+          + 校验熔断      ──► 自动跑本地构建/类型检查/单测（Verify Commands）
+          + 受控重规划    ──► 报错日志写入 `.ai/verify-error.log`，喂回同一会话自动修复（最多 2 次）
+                          ──► 若连修未果【被动触发】，或 DeepSeek 触及 `## Replan Triggers` 写入
+                              `.ai/blocker.md` / `NEED_REPLAN`【主动触发】：
+                              回弹给 Neo（上限 `maxReplans=1`）做三路结构化裁决：
+                                • PATCH_PLAN：修订计划，保留现有代码 → 新开干净 DeepSeek 会话继续
+                                • ROLLBACK_AND_REPLAN：Git 干净回滚本阶段改动（保留 `.ai/`）→ 新会话重做
+                                • ABORT_TO_HUMAN：环境/凭据/产品级阻塞 → 立即停机 + 亮红点喊人
+        │
+  Step 4  self_review     导出 `.ai/self.diff` → 强制新开零历史 DeepSeek 会话独立自审与修复
+                          ──► 复跑校验熔断 → 打临时 Git 检查点 `checkpoint-1`
+        │
+  Step 5  audit_1         导出 `baseCommit..cp1` 到 `.ai/review-1.diff`
+          + fix_1         ──► Neo (`--json-schema`) 深度审计，写入 `.ai/review-1.md` 并输出确定性裁决：
+                              `{ verdict: "APPROVE" | "RE_REVIEW", blocking_count, action_items_count }`
+                          ├─ 零待修项：直接跳过 `fix_1` 与 `audit_2`
+                          └─ 有待修项：DeepSeek 按 `.ai/review-1.md` 修复 → 复跑校验 → 打 `checkpoint-2`
+        │
+  Step 6  audit_2 (条件)  ├─ Audit 1 == APPROVE   → 自动跳过二审（省额度、省时间）
+          + fix_2         └─ Audit 1 == RE_REVIEW → Neo 只审增量 `cp1..cp2`（`.ai/review-2.diff`）
+                                                    → 写入 `.ai/review-2.md` → 必要时 DeepSeek 终修 + 校验
+        │
+        ▼
+[阶段 C：收尾、报告沉淀、归档与提醒 (Finalize)]
+  - 默认执行 `git reset --soft <baseCommit>`，合并临时 `deepflow-wip` commits 留下干净工作区 diff
+  - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
+  - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git）
+  - 生成 `.ai/summary.md`（含耗时、Token 账单、Replan 记录），将 Orca 卡片置为 `in-review` + 点亮未读红点
+```
+
+---
+
+## 二、为什么需要受控动态重规划（Bounded Replan）？
+
+早期固定状态机最大的短板是**偏刚性**：如果 `Locked Plan` 的某个前提与真实代码矛盾，执行模型连修 2 次编译失败后就只能直接熔断停机喊人。
+
+参考 Google Antigravity Orchestrator 的回弹机制，DeepFlow 实现了**带硬护栏的受控动态重规划**：
+
+1. **双通道触发**：
+   - **被动触发**：本地校验连续失败耗尽同会话自修次数（默认 2 次）；
+   - **主动触发**：DeepSeek 在实施中触及 `.ai/plan.md` 的 `## Replan Triggers` 或发现根本架构冲突时，不硬凑、不改坏测试，直接写 `.ai/blocker.md` 并输出 `NEED_REPLAN` 主动举手。
+2. **三路结构化裁决（`REPLAN_DECISION_SCHEMA`）**：
+   - `PATCH_PLAN`：大方向正确，仅修正局部接口/依赖/验证命令，保留现有代码继续；
+   - `ROLLBACK_AND_REPLAN`：当前方向已写歪，自动通过 Git 回滚当前阶段改坏的文件与未跟踪垃圾文件（**`.ai/` 完整保留**；若启动前工作区本身已有未提交改动，则自动安全降级为不破坏原改动的 `PATCH_PLAN`），再按新方案重来；
+   - `ABORT_TO_HUMAN`：缺密钥/环境异常/需要业务决策，立刻停机亮红点，绝不浪费重试额度。
+3. **三道防死循环护栏**：
+   - 全局硬上限 `maxReplans`（默认 `1`，可配 `--max-replans 2`）；
+   - 每次重规划后**强制丢弃卡死的旧 DeepSeek 会话**，启用全新干净会话按修订后的计划 + `.ai/replan-handoff.md` 实施；
+   - 所有遇阻与改道原因自动写入 `## Replan Log`，并在最终 `docs/dev-reports/` 正式报告中沉淀下来。
+
+---
+
+## 三、文档与过程产物的三层管理
+
+为了做到**既不污染业务仓库、又不丢失决策上下文、还能沉淀高质量工程资产**，DeepFlow 将产出分为三层：
+
+| 层级 | 内容 | 位置 | 是否进 Git | 作用 |
+| :--- | :--- | :--- | :--- | :--- |
+| **1. 当前热态** | 正在执行的 `plan.md`、`review-*.md`、`*.diff`、`state.json`、`run.log` | `.ai/` | 否（自动写入 `.git/info/exclude`） | 供状态机流转与 `--resume` 断点续跑；新任务开始时自动清理旧热态防污染 |
+| **2. 过程归档** | 每次任务结束后的完整原始过程快照（自动排除超大 `*.diff`） | `.ai/archive/<YYYYMMDD-HHMM>-<slug>/` | 否 | 防止同一 Worktree 下次任务覆盖，保留完整原始审计/重规划轨迹 |
+| **3. 正式开发报告** | 将 `plan + review + Replan Log + diff` **提炼去噪**后的 5 节中文报告 | `docs/dev-reports/<YYYY-MM-DD>-<slug>.md`（默认自动输出） | **是**（随本次代码一起待审查提交） | 沉淀为正式文档、PR 描述或技术文章一手素材（可用 `--no-report-dir` 关闭或 `--report-dir` 改目录） |
+
+正式开发报告固定包含 5 个去噪章节：
+1. `## 1. 背景与目标`
+2. `## 2. 关键设计决策`（仅保留最终拍板的决定、取舍原因及关键 Replan 改道记录）
+3. `## 3. 代码改动清单`
+4. `## 4. 验证与审计结论`
+5. `## 5. 已知限制与后续待办`
+
+---
+
+## 四、深度对比：DeepFlow vs. Orca 原生编排 vs. Antigravity Orchestrator
+
+### 1. DeepFlow vs. Orca 原生 `orchestration`（Coordinator + Workers）
+
+Orca 原生支持由当前 Antigravity (Neo) Chat 当 Coordinator，通过 `orca orchestration worker-start --agent opencode2` 拉起 OpenCode Worker 并用事件唤醒驱动多轮交互。两者定位对比如下：
+
+| 维度 | DeepFlow（确定性 Harness + Orca 托管终端） | Orca 原生 `orchestration`（纯多 Agent 编排） |
+| :--- | :--- | :--- |
+| **流程确定性** | **100%**（代码硬控制循环次数、熔断、重规划上限、断点续跑） | 中（依赖 Skill/Prompt 约束，长对话偶发跳步） |
+| **Token 成本** | **最低**（Neo 每步都是独立短上下文，只读 `plan.md` + 增量 `diff`） | 偏高（Coordinator 带着全流程历史上下文持续膨胀） |
+| **GUI 交互与通知** | **极佳**（`/grill-me` 走 GUI 点选卡片 + 托管终端不超时 + 侧边栏进度与红点） | 极佳（每个 Worker 都有原生会话可旁观、随时插话接管） |
+| **多 Worktree 并行** | **极稳**（每个 Worktree 独立黑盒 + 独立终端 Tab，互不干扰） | 良好（多套 Coordinator 长对话并行较吃上下文） |
+| **适用场景** | **标准化高频全自动流水线（主力推荐）** | 高度探索性任务、需要人中途频繁插手微调 |
+
+### 2. DeepFlow vs. Google Antigravity 原生 Orchestrator
+
+根据 Google Antigravity 官方文档（已核对原文：[Models & Orchestrator](https://antigravity.google/docs/models.md)、[Choosing an Agent Pattern](https://antigravity.google/docs/learn/choosing-an-agent-pattern.md)），Antigravity 的 **Orchestrator** 是在**单个对话内**配对 Planner（如 Gemini 4 Neon / Carbon / Claude Opus 5.5）与 Executor（如 Gemini 4 Hydrogen / Neon / Claude Sonnet 5.5），共享热上下文，在单次回复内动态交接并在 Executor 遇阻或校验失败 2 次时自动切回 Planner 修订计划。
+
+| 对比维度 | DeepFlow（自建 Harness） | Antigravity Orchestrator（官方原生） |
+| :--- | :--- | :--- |
+| **模型组合与成本结构** | **跨厂商/跨额度池套利 + 异构互补**：70%~80% 高吞吐编码/修复/自审卸载给 OpenCode DeepSeek 4.1 Flash，极少量架构定稿与审计才花 Neo 额度；且**不同模型家族互审**盲区更少 | **全吃 Antigravity 同一套套餐额度**：仅限内置模型配对（Enterprise 锁死 Carbon + Hydrogen），无法接入外部 OpenCode Go / DeepSeek 额度 |
+| **执行速度与冷启动** | **偏慢**：每步独立拉进程（`opencode --standalone` 冷启动加载插件与 MCP 约 5~6s），小任务也需 3~4 分钟 | **极快且丝滑**：共享同一运行时热上下文、高 Prompt Cache 命中率、零进程冷启动 |
+| **遇阻自适应能力** | **受控动态重规划（Bounded Replan）**：支持被动校验失败升级与主动 `NEED_REPLAN` 举手，Neo 三路裁决（`PATCH_PLAN` / Git 零残渣 `ROLLBACK_AND_REPLAN` / `ABORT_TO_HUMAN`）；默认上限 1 次，超限果断熔断 | **极强**：单会话内遇阻或校验失败 2 次原地无缝切回 Planner 审视现场并动态修改计划，适合多轮试探 |
+| **独立审查与防幻觉** | **极强**：Step 4 强制零历史新会话审 `self.diff`，Step 5/6 让 Neo 脱离编码过程、基于纯 Git 增量 Diff + `--json-schema` 强制裁决，彻底消除上下文惯性 | **偏弱**：Planner 与 Executor 共享同一长对话记忆，自带确认偏差；官方也建议若需多轮对抗挑刺复验，应改用 `/boost` |
+| **确定性与断点续跑** | **100% 确定性**：硬编码校验熔断、Git Checkpoint、`.ai/state.json` 断点续跑（`deepflow --resume`） | 概率性；无外部状态机级断点与标准化过程归档 |
+| **工程交付物沉淀** | **自动沉淀**：默认输出去噪版 `docs/dev-reports/` 正式报告、`.ai/archive/` 过程快照、Token 账单与 Orca 侧边栏状态同步 | 无标准报告/归档，需自行从聊天记录整理 |
+| **中途人机插话** | 偏向“前半段 `/grill-me` 聊透，后半段全自动挂机”，适合多 Worktree 并行 | 偏向“边做边聊”，Executor 干活时随时插话即可回传 Planner 调向 |
+| **维护成本** | 需轻度维护（上游 `agy` / `opencode` 若变更 CLI 参数或 JSON 结构需微调 `src/runners/`） | **零维护**（官方原生升级） |
+
+### 3. 实战选型速查表（互补使用，不必二选一）
+
+| 任务特征 | 推荐方式 | 理由 |
+| :--- | :--- | :--- |
+| 改文档、小修补、单文件小改动 | **Antigravity 单模型（Hydrogen / Neon）** | 最快、最省事 |
+| 常规跨文件开发、探索性改动、需要中途频繁插话微调 | **Antigravity Orchestrator（Neon + Hydrogen）** | 热上下文切换极快、丝滑、零维护 |
+| 复杂需求、深层 Bug、性能优化、想省 Neo 额度、需要严格异构双审 + 自动沉淀 `docs/dev-reports/`、或在 Orca 开多 Worktree 挂机并行 | **`/grill-me` + `/deepflow`** | 异构独立审计 + 校验熔断 + 受控重规划 + 断点续跑 + 自动报告归档 + 侧边栏红点提醒 |
+| 极难定位的偶发疑难 Bug（且不计 Antigravity 额度消耗） | **Antigravity `/boost`** | 官方原生多轮挑战-验证专精模式 |
+
+---
+
+## 五、安装与前置要求
+
+- **环境要求**：Node.js `>= 20`（零第三方 npm 依赖）、Git、已安装并登录 `agy`（Antigravity CLI）与 `opencode`（OpenCode CLI）；在 Orca 内使用时自动识别 `ORCA_CLI_COMMAND` / `orca.exe`。
+- **一键安装**：
 
 ```powershell
 # 1. 注册全局 deepflow 命令
 npm link
 
-# 2. 安装全局 /deepflow Skill（Antigravity & OpenCode）
+# 2. 安装全局 /deepflow Skill（自动同步至 ~/.agents/skills/ 与 ~/.gemini/config/skills/）
 npm run install-skill
+
+# 3. 运行单元测试验证环境
+npm test
 ```
 
-## 日常使用方式
+> 配套技能优化：`~/.agents/skills/grilling/SKILL.md` 已配置为**强制优先调用交互式提问工具**（`question` / `ask_question` / `AskUserQuestion`），在 Orca GUI 里运行 `/grill-me` 时会直接弹出点选卡片（推荐项排第一），无需再看大段纯文本问卷。
 
-### 方式 1：Orca GUI（推荐，体验最好）
-1. 在 Orca 中打开目标 Worktree 的 Antigravity (Neo) Chat；
-2. 用 `/grill-me` 聊透需求；
-3. 确认后直接输入 `/deepflow` —— Neo 会自动写入 `.ai/plan.md` 并执行 `deepflow --from-plan --spawn`，在当前 Worktree 新开托管终端 Tab 异步跑完全程，你可以立刻切去下一个 Worktree。
+---
 
-### 方式 2：Orca 终端一条龙
+## 六、日常使用方式
+
+### 方式 1：Orca GUI（主力推荐）
+
+1. 在 Orca 里新建或切到目标 Worktree，打开 **Antigravity (Neo)** 对话；
+2. 输入 `/grill-me`（通过交互选择卡片把需求、边界条件和验证命令聊透）；
+3. 聊完直接输入 `/deepflow` —— Neo 会自动写入 `.ai/plan.md` 并执行 `deepflow --from-plan --spawn`，在当前 Worktree 自动打开名为 `DeepFlow` 的托管终端 Tab 异步跑完全程；
+4. 你可以立刻切去别的 Worktree 并行启动下一个任务，盯左侧边栏进度条，亮未读红点时回来验 `docs/dev-reports/` 与 `git diff` 即可。
+
+> 也可以直接一步输入 `/deepflow 你的需求`：如果需求还不清晰，Skill 会让 Neo 先弹卡片把关键点问清，再自动写 `.ai/plan.md` 并启动后半段。
+
+### 方式 2：Orca 终端命令行
+
 ```powershell
-# 交互启动 agy grill-me，写入 .ai/plan.md 后退出 agy 即自动接管
+# 交互一条龙：自动拉起 agy -i 做 grill-me，写入 .ai/plan.md 后退出 agy 自动接管后半段
 deepflow
 
 # 已有 .ai/plan.md，直接跑全自动闭环
 deepflow --from-plan
 
-# 一句话需求全自动（不经过人工交互）
-deepflow --task "优化列表滚动时的内存抖动问题并补充单测"
+# 在当前 Orca Worktree 新开托管终端 Tab 异步运行（不阻塞当前终端/Chat）
+deepflow --from-plan --spawn
 
-# 中途熔断或网络中断后从断点续跑
+# 一句话需求全自动（跳过人工对齐，由 Neo 先写 .ai/plan.md）
+deepflow --task "优化图片列表滚动时的内存抖动问题并补充单测"
+
+# 中途因网络中断或校验熔断停机后，从 .ai/state.json 断点原位续跑（已完成步骤自动跳过）
 deepflow --resume
 
-# 查看当前进度
+# 查看当前 Worktree 进度与断点状态
 deepflow --status
+
+# 生成标准 .ai/plan.md 空白模板
+deepflow --init-plan
 ```
 
-## 配置优先级
+---
 
-1. CLI 参数：`--neo-model`、`--coder-model`、`--rounds`、`--verify "<cmd>"`、`--no-verify`、`--verify-retries`、`--max-replans <n>`、`--no-replan`、`--report-dir <dir>`、`--no-report-dir`、`--slug <name>`、`--no-report`、`--no-archive`、`--keep-wip`、`--force-audit-2`
-2. 项目级配置文件 `.ai/flow.json`（可选）：
-   ```json
-   {
-     "neoModel": "gemini-4-neon-high",
-     "coderModel": "opencode-go/deepseek-v4.1-flash",
-     "maxRefineRounds": 2,
-     "maxVerifyRetries": 2,
-     "maxReplans": 1,
-     "verify": ["npm run typecheck", "npm test"],
-     "reportDir": "docs/dev-reports"
-   }
-   ```
-3. `.ai/plan.md` 中的 `## Verify Commands` 代码块
-4. 自动探测（`package.json` / `gradlew` / `Cargo.toml` / `go.mod` / `pyproject.toml`）
+## 七、配置与校验熔断优先级
 
-> `.ai/` 会自动写入当前仓库的 `.git/info/exclude`，不污染 `git status` 或项目自身的 `.gitignore`。
+### 校验熔断命令（Verify Commands）4 层优先级
+
+1. **命令行参数**：`--verify "pnpm typecheck"`（或 `--no-verify` 关闭校验）
+2. **项目级配置 `.ai/flow.json`**：`"verify": ["npm run typecheck", "npm test"]`
+3. **`.ai/plan.md` 中的 `## Verify Commands` 代码块**：阶段 A 对齐时由 Neo 结合本次改动精准填写（写 `none` 可显式跳过）
+4. **自动探测兜底**：依次探测 `package.json`（`typecheck`/`check`/`build`/`test`）、`gradlew`、`Cargo.toml`、`go.mod`、`pyproject.toml`
+
+### 项目级配置文件 `.ai/flow.json`（可选）
+
+```json
+{
+  "neoModel": "gemini-4-neon-high",
+  "coderModel": "opencode-go/deepseek-v4.1-flash",
+  "maxRefineRounds": 2,
+  "maxVerifyRetries": 2,
+  "maxReplans": 1,
+  "verify": ["npm run typecheck", "npm test"],
+  "reportDir": "docs/dev-reports",
+  "report": true,
+  "archive": true,
+  "keepWip": false
+}
+```
+
+### CLI 参数速查
+
+| 参数 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `--from-plan` | - | 从已有 `.ai/plan.md` 启动全自动闭环 |
+| `--task "<text>"` | - | 从一句话需求启动（Neo 自动先写 `.ai/plan.md`） |
+| `--resume` | - | 从 `.ai/state.json` 断点续跑 |
+| `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
+| `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
+| `--coder-model <id>` | `opencode-go/deepseek-v4.1-flash` | 细化、编码、自审、修复与报告提炼模型 |
+| `--rounds <n>` | `2` | DeepSeek ↔ Neo 最大讨论轮数（支持 `NO_QUESTIONS` 早停） |
+| `--verify "<cmd>"` / `--no-verify` | 自动解析 | 显式指定或关闭校验熔断命令 |
+| `--verify-retries <n>` | `2` | 校验失败时同会话自动修复次数 |
+| `--max-replans <n>` / `--no-replan` | `1` | 遇阻回弹 Neo 受控动态重规划最大次数 |
+| `--report-dir <dir>` / `--no-report-dir` | `docs/dev-reports` | 正式开发报告输出目录（支持相对路径或绝对路径如 Obsidian 目录） |
+| `--slug <name>` | 自动推导 | 自定义归档目录与正式报告文件名短名 |
+| `--no-report` / `--no-archive` | 均开启 | 跳过精炼报告生成或跳过 `.ai/archive/` 归档 |
+| `--force-audit-2` | `false` | 即使 Audit 1 为 `APPROVE` 也强制执行 Neo Audit 2 |
+| `--keep-wip` | `false` | 保留临时 `deepflow-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
+| `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
+
+---
+
+## 八、仓库结构与 Windows 工程细节
+
+```text
+work-flow-coding/
+├── bin/deepflow.mjs          # 全局 CLI 入口与参数解析
+├── src/
+│   ├── pipeline.mjs          # 6 阶段确定性状态机 + Bounded Replan + 收尾归档
+│   ├── config.mjs            # 默认值 + .ai/flow.json + CLI 合并
+│   ├── state.mjs             # 原子状态持久化、彩色流式日志、.git/info/exclude 注入
+│   ├── prompts.mjs           # .ai/plan.md 状态机模板、极短阶段指令、JSON Schemas
+│   ├── verify.mjs            # 4 层 Verify 命令解析与执行
+│   ├── git-guard.mjs         # WIP checkpoint、增量 diff 提取、安全回滚与 soft reset
+│   ├── archive.mjs           # Slug 推导、旧热态清理、.ai/archive/ 归档与正式报告发布
+│   └── runners/
+│       ├── agy.mjs           # 封装 agy.exe（无 BOM --json-schema、-p、-i）
+│       ├── opencode.mjs      # 直调原生 opencode.exe（关 stdin 防挂起、NDJSON 实时解析）
+│       └── orca.mjs          # 封装 orca worktree set 卡片同步与 orca terminal create
+├── skill/deepflow/SKILL.md   # Orca GUI /deepflow 交接技能
+├── scripts/install-skill.mjs # 安装全局技能脚本
+└── test/deepflow.test.mjs    # 11 项全路径单元测试（node:test，零外部依赖）
+```
+
+**已踩平的 Windows 原生工程坑**：
+- **无 BOM JSON Schema**：`agy --json-schema` 严格拒绝 UTF-8 BOM，Harness 统一用 Node.js 无 BOM UTF-8 写入 `.ai/schemas/*.json`。
+- **绕过 `opencode.ps1` 管道挂起**：Windows 下直接解析并 `spawn` 原生 `opencode.exe` 且关闭 `stdin`（`stdio: ['ignore', 'pipe', 'pipe']`），彻底避免 PowerShell shim 的 stdin 死等与引号转义问题。
+- **隔离 `.ai/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.ai/`，收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.ai/` 过程文件与归档永不误删。
