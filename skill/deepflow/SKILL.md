@@ -1,0 +1,49 @@
+---
+name: deepflow
+description: >-
+  Hand off an aligned requirement or plan from Antigravity (Neo) GUI chat to the
+  deterministic DeepFlow autonomous pipeline (DeepSeek 4.1 Flash <-> Neo refine,
+  implement, verify circuit breaker, fresh-session self-review, Neo Audit 1 + conditional Audit 2)
+  running inside a managed Orca terminal tab in the active worktree. Use when the user says
+  "/deepflow", "启动 deepflow", "写入 plan.md 并执行 deepflow", or after finishing /grill-me
+  and asking to start the autonomous coding loop.
+---
+
+# DeepFlow Handoff Skill
+
+You are the **Stage A (Alignment & Planning)** architect in Orca GUI. Your job is to turn the aligned discussion into `.ai/plan.md` and hand off execution to the deterministic `deepflow` CLI inside an Orca-managed terminal tab so the GUI never times out.
+
+## Procedure
+
+1. **Ensure alignment first**:
+   - If the user's requirements are still vague and they haven't completed `/grill-me` or aligned key decisions yet, align before handing off—and whenever you ask clarifying questions in Orca / GUI chat, **MUST call the session's interactive question tool** (`question`, `ask_question`, `AskUserQuestion`, or `ask_user_question`) with the recommended option first (`(Recommended)`), instead of dumping plain-text questionnaires.
+   - If the user has already aligned the requirements in this chat, proceed immediately.
+
+2. **Write `.ai/plan.md` (do NOT edit business source code)**:
+   - Create/overwrite `.ai/plan.md` in the current repository root with these exact headings:
+     - `## Goal` — Clear statement of the feature, bug root cause, or performance target.
+     - `## Scope & Files` — Concrete file paths, modules to modify/create, and explicit non-goals.
+     - `## Approach` — Architecture, key data/control flow, edge cases, and risk mitigations.
+     - `## Verify Commands` — A fenced ` ```sh ` block with the exact local build / typecheck / unit test commands appropriate for this repository and task (write `none` only if no automated check exists).
+     - `## Open Questions (Q&A)` — Any residual implementation-level details for DeepSeek to double-check (or leave empty).
+     - `## Locked Plan` — Numbered, unambiguous, step-by-step implementation checklist ready for DeepSeek to challenge and execute.
+
+3. **Launch DeepFlow in a managed Orca terminal tab (non-blocking)**:
+   - Run this exact command from the workspace root:
+     ```powershell
+     deepflow --from-plan --spawn
+     ```
+   - Optional flags if the user explicitly requested them:
+     - `--verify "<cmd>"` or `--no-verify`
+     - `--rounds <n>` (default 2)
+     - `--neo-model <id>` (default `gemini-4-neon-high`)
+     - `--coder-model <id>` (default `opencode-go/deepseek-v4.1-flash`)
+     - `--report-dir <dir>` (override formal docs dir; defaults to `docs/dev-reports`) / `--no-report-dir`
+     - `--slug <name>` / `--no-report` / `--no-archive`
+     - `--force-audit-2` or `--keep-wip`
+   - Do **NOT** run `deepflow --from-plan` synchronously inside chat (long pipelines can exceed chat tool timeouts). Always use `--spawn` when triggered from GUI chat.
+
+4. **Report back concisely and stop**:
+   - Confirm `.ai/plan.md` has been written (with clickable link).
+   - Report the spawned Orca terminal tab title/handle returned by `--spawn`.
+   - Remind the user that progress will sync live to the Orca sidebar worktree card, and an unread badge will appear once the distilled report is written to `docs/dev-reports/` (with full run artifacts archived under `.ai/archive/`) and `.ai/summary.md` is ready (or if the verify circuit breaker needs attention, in which case `deepflow --resume` continues from the checkpoint).

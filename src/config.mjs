@@ -1,0 +1,65 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const DEFAULT_CONFIG = {
+  neoModel: 'gemini-4-neon-high',
+  coderModel: 'opencode-go/deepseek-v4.1-flash',
+  maxRefineRounds: 2,
+  maxVerifyRetries: 2,
+  keepWip: false,
+  standalone: true,
+  stepTimeoutMs: 20 * 60 * 1000,
+  verifyTimeoutMs: 5 * 60 * 1000,
+  maxDiffChars: 120_000,
+  verify: null,
+  noVerify: false,
+  forceAudit2: false,
+  report: true,
+  archive: true,
+  reportDir: 'docs/dev-reports',
+  slug: null,
+};
+
+export function readFlowConfig(cwd) {
+  const filePath = path.join(cwd, '.ai', 'flow.json');
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') return parsed;
+  } catch (err) {
+    throw new Error(`Invalid .ai/flow.json: ${err.message}`);
+  }
+  return {};
+}
+
+export function resolveConfig(cwd, cliOverrides = {}) {
+  const fileCfg = readFlowConfig(cwd);
+  const merged = {
+    ...DEFAULT_CONFIG,
+    ...fileCfg,
+  };
+
+  for (const [key, value] of Object.entries(cliOverrides)) {
+    if (value !== undefined) {
+      merged[key] = value;
+    }
+  }
+
+  if (typeof merged.verify === 'string') {
+    merged.verify = merged.verify.trim() ? [merged.verify.trim()] : null;
+  }
+
+  merged.maxRefineRounds = clampInt(merged.maxRefineRounds, 0, 5, DEFAULT_CONFIG.maxRefineRounds);
+  merged.maxVerifyRetries = clampInt(merged.maxVerifyRetries, 0, 5, DEFAULT_CONFIG.maxVerifyRetries);
+  merged.stepTimeoutMs = clampInt(merged.stepTimeoutMs, 10_000, 120 * 60 * 1000, DEFAULT_CONFIG.stepTimeoutMs);
+  merged.verifyTimeoutMs = clampInt(merged.verifyTimeoutMs, 5_000, 30 * 60 * 1000, DEFAULT_CONFIG.verifyTimeoutMs);
+
+  return merged;
+}
+
+function clampInt(value, min, max, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(n)));
+}

@@ -1,0 +1,17 @@
+{
+  "name": "deepflow-harness",
+  "version": "0.1.0",
+  "description": "Deterministic Antigravity (Neo) + OpenCode (DeepSeek) coding workflow harness with Orca integration",
+  "type": "module",
+  "bin": {
+    "deepflow": "./bin/deepflow.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install-skill": "node scripts/install-skill.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "private": true
+}

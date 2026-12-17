@@ -1,0 +1,544 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+
+import { resolveConfig } from '../src/config.mjs';
+import { createLogger, loadState } from '../src/state.mjs';
+import { parseAgyJsonOutput } from '../src/runners/agy.mjs';
+import { parseOpencodeNdjson } from '../src/runners/opencode.mjs';
+import { createGitGuard } from '../src/git-guard.mjs';
+import {
+  detectProjectVerifyCommands,
+  extractVerifyCommandsFromPlan,
+  resolveVerifyCommands,
+} from '../src/verify.mjs';
+import {
+  archiveRunArtifacts,
+  deriveTaskSlug,
+  publishFormalReport,
+  sanitizeSlug,
+} from '../src/archive.mjs';
+import { runPipeline } from '../src/pipeline.mjs';
+
+function makeTempGitRepo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepflow-test-'));
+  execFileSync('git', ['init'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['config', 'user.name', 'Test User'], { cwd: dir, stdio: 'ignore' });
+  fs.writeFileSync(path.join(dir, 'app.js'), 'export const add = (a, b) => a + b;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: dir, stdio: 'ignore' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
+  return dir;
+}
+
+function makeFakeOrca() {
+  const calls = [];
+  return {
+    available: true,
+    calls,
+    setWorktreeStatus(payload) {
+      calls.push(payload);
+      return true;
+    },
+    spawnManagedTerminal() {
+      return { ok: true };
+    },
+  };
+}
+
+test('parseAgyJsonOutput handles clean JSON and prefixed warnings', () => {
+  const clean = parseAgyJsonOutput('{"status":"SUCCESS","structured_output":{"verdict":"APPROVE"},"response":"ok"}');
+  assert.equal(clean.structured_output.verdict, 'APPROVE');
+
+  const noisy = parseAgyJsonOutput(
+    'warn: something\n{"status":"SUCCESS","structured_output":{"verdict":"RE_REVIEW"},"response":"fix"}',
+  );
+  assert.equal(noisy.structured_output.verdict, 'RE_REVIEW');
+});
+
+test('parseOpencodeNdjson extracts sessionID, text, and token usage', () => {
+  const ndjson = [
+    JSON.stringify({ type: 'step_start', sessionID: 'ses_abc123', part: {} }),
+    JSON.stringify({ type: 'tool_use', sessionID: 'ses_abc123', part: { tool: 'edit' } }),
+    JSON.stringify({ type: 'text', sessionID: 'ses_abc123', part: { text: 'Hello ' } }),
+    JSON.stringify({ type: 'text', sessionID: 'ses_abc123', part: { text: 'World' } }),
+    JSON.stringify({
+      type: 'step_finish',
+      sessionID: 'ses_abc123',
+      part: { tokens: { input: 100, output: 20, reasoning: 10, cache: { read: 5 } } },
+    }),
+  ].join('\n');
+
+  const parsed = parseOpencodeNdjson(ndjson);
+  assert.equal(parsed.sessionId, 'ses_abc123');
+  assert.equal(parsed.text, 'Hello World');
+  assert.equal(parsed.toolCount, 1);
+  assert.equal(parsed.usage.total_tokens, 130);
+});
+
+test('extractVerifyCommandsFromPlan and detectProjectVerifyCommands work by priority', () => {
+  const plan = [
+    '# Plan',
+    '## Verify Commands',
+    '```sh',
+    '# comment',
+    'npm run typecheck',
+    'npm test',
+    '```',
+    '## Locked Plan',
+    '- step 1',
+  ].join('\n');
+
+  assert.deepEqual(extractVerifyCommandsFromPlan(plan), ['npm run typecheck', 'npm test']);
+
+  const skipPlan = '## Verify Commands\n```sh\nnone\n```\n';
+  assert.deepEqual(extractVerifyCommandsFromPlan(skipPlan), []);
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'deepflow-detect-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ scripts: { build: 'tsc', test: 'node --test' } }),
+      'utf8',
+    );
+    assert.deepEqual(detectProjectVerifyCommands(dir), ['npm run build', 'npm run test']);
+
+    const resolvedCli = resolveVerifyCommands({
+      cwd: dir,
+      config: resolveConfig(dir, { verify: 'custom-check' }),
+      planText: plan,
+    });
+    assert.equal(resolvedCli.source, 'config/cli');
+    assert.deepEqual(resolvedCli.commands, ['custom-check']);
+
+    const resolvedPlan = resolveVerifyCommands({
+      cwd: dir,
+      config: resolveConfig(dir),
+      planText: plan,
+    });
+    assert.equal(resolvedPlan.source, 'plan.md');
+    assert.deepEqual(resolvedPlan.commands, ['npm run typecheck', 'npm test']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: early-stop refine + fresh self-review + APPROVE skips fix_1 and audit_2', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      [
+        '# Plan',
+        '## Goal',
+        'Add multiply function',
+        '## Verify Commands',
+        '```sh',
+        'node -e "process.exit(0)"',
+        '```',
+        '## Open Questions (Q&A)',
+        '',
+        '## Locked Plan',
+        '1. Export multiply(a, b) in app.js with full validation and tests.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const baseHead = git.getHeadCommit(dir);
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    const opencodeCalls = [];
+    const agyCalls = [];
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        opencodeCalls.push(opts);
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 'ses_ref1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 100 } };
+        }
+        if (opts.title === 'DeepFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const mul = (a, b) => a * b;\n', 'utf8');
+          return { sessionId: 'ses_impl', text: 'implemented', durationSec: 2, usage: { total_tokens: 200 } };
+        }
+        if (opts.title.startsWith('DeepFlow self-review')) {
+          assert.equal(opts.sessionId, null, 'self-review MUST use a fresh session');
+          return { sessionId: 'ses_self', text: 'looks clean', durationSec: 1, usage: { total_tokens: 150 } };
+        }
+        if (opts.title === 'DeepFlow report') {
+          fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# 开发报告\n\n## 1. 背景与目标\nAdd multiply\n', 'utf8');
+          return { sessionId: 'ses_report', text: 'report written', durationSec: 1, usage: { total_tokens: 90 } };
+        }
+        throw new Error(`Unexpected opencode call: ${opts.title}`);
+      },
+      agy: async (opts) => {
+        agyCalls.push(opts);
+        if (opts.schemaName === 'audit-1-verdict') {
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# Audit 1\n\nAll good.\n', 'utf8');
+          return {
+            text: 'ok',
+            structuredOutput: {
+              verdict: 'APPROVE',
+              blocking_count: 0,
+              action_items_count: 0,
+              summary: 'Clean implementation',
+              key_issues: [],
+            },
+            conversationId: 'conv_a1',
+            durationSec: 2,
+            usage: { total_tokens: 500 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+    };
+
+    const config = resolveConfig(dir);
+    const { state, summaryPath } = await runPipeline({
+      cwd: dir,
+      config,
+      mode: 'from-plan',
+      deps,
+    });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(state.refineLocked, true);
+    assert.equal(state.audit1Verdict, 'APPROVE');
+    assert.equal(state.steps.fix_1.skipped, true);
+    assert.equal(state.steps.audit_2.skipped, true);
+    assert.equal(agyCalls.length, 1);
+    assert.equal(opencodeCalls.length, 4);
+    assert.ok(fs.existsSync(summaryPath));
+    assert.ok(state.formalReportPath && state.formalReportPath.startsWith('docs/dev-reports/'));
+    assert.ok(fs.existsSync(path.join(dir, state.formalReportPath)));
+    assert.ok(state.archiveDir && fs.existsSync(path.join(dir, state.archiveDir, 'report.md')));
+    assert.ok(fs.existsSync(path.join(dir, state.archiveDir, 'plan.md')));
+    assert.ok(!fs.existsSync(path.join(dir, state.archiveDir, 'self.diff')), 'large diffs must not bloat archive');
+
+    // WIP checkpoint was soft-reset back to baseHead, preserving changes in workspace
+    assert.equal(git.getHeadCommit(dir), baseHead);
+    assert.ok(fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('export const mul'));
+
+    // Orca received final in-review + unread notification
+    const lastOrca = orca.calls.at(-1);
+    assert.equal(lastOrca.workspaceStatus, 'in-review');
+    assert.equal(lastOrca.unread, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: verify retry + RE_REVIEW triggers incremental Audit 2 and Fix 2', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let verifyCount = 0;
+    const seenSessionIds = [];
+    let audit2DiffContent = '';
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => {
+        verifyCount += 1;
+        // Fail once right after implement, pass every time after
+        if (verifyCount === 1) {
+          fs.writeFileSync(path.join(dir, '.ai', 'verify-error.log'), 'SyntaxError: mock\n', 'utf8');
+          return { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] };
+        }
+        return { ok: true, skipped: false, results: [] };
+      },
+      agy: async (opts) => {
+        if (!opts.schemaName) {
+          fs.writeFileSync(
+            path.join(dir, '.ai', 'plan.md'),
+            '# Plan\n## Verify Commands\n```sh\nnpm test\n```\n## Open Questions (Q&A)\n## Locked Plan\n',
+            'utf8',
+          );
+          return { text: 'planned', structuredOutput: null, conversationId: 'c_plan', durationSec: 1, usage: { total_tokens: 300 } };
+        }
+        if (opts.schemaName === 'refine-answer-r1') {
+          return {
+            text: 'r1',
+            structuredOutput: { locked: false, open_count: 1, summary: 'need round 2' },
+            conversationId: 'c_r1',
+            durationSec: 1,
+            usage: { total_tokens: 200 },
+          };
+        }
+        if (opts.schemaName === 'refine-answer-r2') {
+          return {
+            text: 'r2',
+            structuredOutput: { locked: true, open_count: 0, summary: 'locked' },
+            conversationId: 'c_r2',
+            durationSec: 1,
+            usage: { total_tokens: 200 },
+          };
+        }
+        if (opts.schemaName === 'audit-1-verdict') {
+          fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# Audit 1\nFix edge case\n', 'utf8');
+          return {
+            text: 'a1',
+            structuredOutput: {
+              verdict: 'RE_REVIEW',
+              blocking_count: 1,
+              action_items_count: 1,
+              summary: 'Fix edge case',
+              key_issues: ['Handle zero'],
+            },
+            conversationId: 'c_a1',
+            durationSec: 2,
+            usage: { total_tokens: 400 },
+          };
+        }
+        if (opts.schemaName === 'audit-2-verdict') {
+          audit2DiffContent = fs.readFileSync(path.join(dir, '.ai', 'review-2.diff'), 'utf8');
+          fs.writeFileSync(path.join(dir, '.ai', 'review-2.md'), '# Audit 2\nMinor polish\n', 'utf8');
+          return {
+            text: 'a2',
+            structuredOutput: {
+              verdict: 'APPROVE',
+              blocking_count: 0,
+              action_items_count: 1,
+              summary: 'One minor polish',
+              key_issues: ['Add comment'],
+            },
+            conversationId: 'c_a2',
+            durationSec: 1,
+            usage: { total_tokens: 250 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+      opencode: async (opts) => {
+        seenSessionIds.push({ title: opts.title, sessionId: opts.sessionId });
+        if (opts.title === 'DeepFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const div = (a, b) => a / b;\n', 'utf8');
+          return { sessionId: 'ses_impl_1', text: 'impl', durationSec: 1, usage: { total_tokens: 100 } };
+        }
+        if (opts.title.startsWith('DeepFlow verify-fix')) {
+          assert.equal(opts.sessionId, 'ses_impl_1', 'verify-fix should reuse implementation session');
+          return { sessionId: 'ses_impl_1', text: 'fixed verify', durationSec: 1, usage: { total_tokens: 80 } };
+        }
+        if (opts.title === 'DeepFlow fix-1') {
+          fs.appendFileSync(path.join(dir, 'app.js'), '// guard zero\n', 'utf8');
+          return { sessionId: 'ses_fix1', text: 'fixed audit 1', durationSec: 1, usage: { total_tokens: 120 } };
+        }
+        if (opts.title === 'DeepFlow fix-2 (final)') {
+          fs.appendFileSync(path.join(dir, 'app.js'), '// final polish\n', 'utf8');
+          return { sessionId: 'ses_fix2', text: 'polished', durationSec: 1, usage: { total_tokens: 90 } };
+        }
+        return { sessionId: 'ses_other', text: 'questions added', durationSec: 1, usage: { total_tokens: 100 } };
+      },
+    };
+
+    const config = resolveConfig(dir);
+    const { state } = await runPipeline({
+      cwd: dir,
+      config,
+      mode: 'task',
+      task: 'Add safe div function',
+      deps,
+    });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(state.steps.implement.verifyRetries, 1);
+    assert.equal(state.audit1Verdict, 'RE_REVIEW');
+    assert.equal(state.audit2Verdict, 'APPROVE');
+    assert.equal(state.steps.fix_2.skipped, undefined);
+    // Audit 2 diff should contain only the incremental fix-1 change, not the earlier implement line as newly added
+    assert.ok(audit2DiffContent.includes('// guard zero'));
+    assert.ok(!audit2DiffContent.includes('+export const div'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: circuit breaker pauses cleanly and --resume skips completed steps', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Verify Commands\n```sh\nnpm test\n```\n## Locked Plan\n1. Update app.js with exported sub(a, b).\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let allowVerifyPass = false;
+    let refineCalls = 0;
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () =>
+        allowVerifyPass
+          ? { ok: true, skipped: false, results: [] }
+          : { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] },
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          refineCalls += 1;
+          return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 50 } };
+        }
+        fs.appendFileSync(path.join(dir, 'app.js'), `// ${opts.title}\n`, 'utf8');
+        return { sessionId: 'ses_code', text: 'done', durationSec: 1, usage: { total_tokens: 50 } };
+      },
+      agy: async () => ({
+        text: 'ok',
+        structuredOutput: {
+          verdict: 'APPROVE',
+          blocking_count: 0,
+          action_items_count: 0,
+          summary: 'ok',
+          key_issues: [],
+        },
+        conversationId: 'c1',
+        durationSec: 1,
+        usage: { total_tokens: 50 },
+      }),
+    };
+
+    const config = resolveConfig(dir, { maxVerifyRetries: 1 });
+
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }),
+      /Circuit breaker tripped/,
+    );
+
+    const brokenState = loadState(dir);
+    assert.equal(brokenState.status, 'circuit_broken');
+    assert.equal(brokenState.currentStep, 'implement');
+    assert.equal(orca.calls.at(-1).unread, true);
+    assert.equal(refineCalls, 1);
+
+    // Now simulate user fixing the broken environment and running --resume
+    allowVerifyPass = true;
+    const { state } = await runPipeline({ cwd: dir, config, resume: true, deps });
+    assert.equal(state.status, 'completed');
+    assert.equal(refineCalls, 1, 'Completed refine step must NOT re-run on --resume');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('archive helpers: sanitizeSlug, deriveTaskSlug, unique archive dir, and formal report publish', () => {
+  const dir = makeTempGitRepo();
+  try {
+    assert.equal(sanitizeSlug('Fix: 图片列表 内存抖动 / OOM!'), 'fix-图片列表-内存抖动-oom');
+    assert.equal(
+      deriveTaskSlug({ cwd: dir, planText: '# Plan\n## Goal\nOptimize image scroll memory\n' }),
+      'optimize-image-scroll-memory',
+    );
+    assert.equal(deriveTaskSlug({ cwd: dir, explicitSlug: 'My Feature' }), 'my-feature');
+
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.ai', 'plan.md'), '# plan\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '.ai', 'report.md'), '# formal report\n', 'utf8');
+    fs.writeFileSync(path.join(dir, '.ai', 'self.diff'), 'huge diff\n', 'utf8');
+
+    const fixedTime = new Date(2026, 11, 17, 16, 45, 0);
+    const first = archiveRunArtifacts(dir, { slug: 'scroll-opt', now: fixedTime });
+    const second = archiveRunArtifacts(dir, { slug: 'scroll-opt', now: fixedTime });
+    assert.equal(first.relativeArchiveDir, '.ai/archive/20261217-1645-scroll-opt');
+    assert.equal(second.relativeArchiveDir, '.ai/archive/20261217-1645-scroll-opt-2');
+    assert.ok(first.copied.includes('plan.md'));
+    assert.ok(first.copied.includes('report.md'));
+    assert.ok(!first.copied.includes('self.diff'));
+
+    const pub1 = publishFormalReport(dir, {
+      reportDir: 'docs/dev-reports',
+      slug: 'scroll-opt',
+      reportPath: path.join(dir, '.ai', 'report.md'),
+      now: fixedTime,
+    });
+    const pub2 = publishFormalReport(dir, {
+      reportDir: 'docs/dev-reports',
+      slug: 'scroll-opt',
+      reportPath: path.join(dir, '.ai', 'report.md'),
+      now: fixedTime,
+    });
+    assert.equal(pub1.displayPath, 'docs/dev-reports/2026-12-17-scroll-opt.md');
+    assert.equal(pub2.displayPath, 'docs/dev-reports/2026-12-17-scroll-opt-2.md');
+    assert.ok(fs.existsSync(pub1.fullPath));
+    assert.ok(fs.existsSync(pub2.fullPath));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: reportDir publishes formal report and non-fatal report error falls back cleanly', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\n支持图文笔记\n## Verify Commands\n```sh\nnone\n```\n## Locked Plan\n1. Add note helper.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: true, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 's1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title === 'DeepFlow report') {
+          throw new Error('simulated transient network error during report');
+        }
+        fs.appendFileSync(path.join(dir, 'app.js'), `// ${opts.title}\n`, 'utf8');
+        return { sessionId: 's2', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async () => ({
+        text: 'ok',
+        structuredOutput: {
+          verdict: 'APPROVE',
+          blocking_count: 0,
+          action_items_count: 0,
+          summary: 'clean',
+          key_issues: [],
+        },
+        conversationId: 'c1',
+        durationSec: 1,
+        usage: { total_tokens: 10 },
+      }),
+    };
+
+    const config = resolveConfig(dir, { reportDir: 'docs/dev-reports', slug: 'image-note' });
+    const { state, formalReportPath, archiveDir } = await runPipeline({
+      cwd: dir,
+      config,
+      mode: 'from-plan',
+      deps,
+    });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(state.steps.report.fallback, true);
+    assert.ok(formalReportPath && formalReportPath.startsWith('docs/dev-reports/'));
+    assert.ok(fs.existsSync(path.join(dir, formalReportPath)));
+    assert.ok(archiveDir && fs.existsSync(path.join(dir, archiveDir, 'report.md')));
+    assert.ok(orca.calls.at(-1).comment.includes(formalReportPath));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

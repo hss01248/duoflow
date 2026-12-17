@@ -1,0 +1,724 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  createInitialState,
+  ensureAiDir,
+  loadState,
+  recordStepResult,
+  saveState,
+} from './state.mjs';
+import {
+  AUDIT_VERDICT_SCHEMA,
+  PROMPTS,
+  REFINE_ANSWER_SCHEMA,
+} from './prompts.mjs';
+import { extractMarkdownSection, resolveVerifyCommands, runVerifySuite } from './verify.mjs';
+import {
+  archiveRunArtifacts,
+  cleanStaleRunArtifacts,
+  deriveTaskSlug,
+  publishFormalReport,
+} from './archive.mjs';
+
+export function hasRealLockedPlan(planText) {
+  const section = extractMarkdownSection(planText, /^locked\s+plan$/i);
+  if (!section) return false;
+  const cleaned = section.replace(/<!--[\s\S]*?-->/g, '').trim();
+  return cleaned.length >= 20;
+}
+
+export function detectNoQuestions(planText, replyText = '') {
+  if (/\bNO_QUESTIONS\b/i.test(replyText || '')) return true;
+  const section = extractMarkdownSection(planText, /^open\s+questions\b/i);
+  if (!section) return false;
+  return /\bNO_QUESTIONS\b/i.test(section);
+}
+
+function formatSec(sec) {
+  if (!Number.isFinite(sec)) return '0s';
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.round(sec % 60);
+  return `${m}m${s}s`;
+}
+
+function summarizeUsage(steps) {
+  let neoTokens = 0;
+  let coderTokens = 0;
+  let totalSec = 0;
+  for (const info of Object.values(steps || {})) {
+    totalSec += Number(info.durationSec || 0);
+    const tok = Number(info.usage?.total_tokens || 0);
+    if (info.runner === 'agy') neoTokens += tok;
+    if (info.runner === 'opencode') coderTokens += tok;
+  }
+  return { neoTokens, coderTokens, totalSec };
+}
+
+function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
+  const { neoTokens, coderTokens, totalSec } = summarizeUsage(state.steps);
+  const lines = [
+    '# DeepFlow Run Summary',
+    '',
+    `- **Status**: \`${state.status}\``,
+    `- **Started**: ${state.startedAt}`,
+    `- **Finished**: ${state.finishedAt || new Date().toISOString()}`,
+    `- **Total Active Model/Verify Time**: ${formatSec(totalSec)}`,
+    `- **Models**: Neo=\`${state.config.neoModel}\` | Coder=\`${state.config.coderModel}\``,
+    `- **Token Totals**: Neo=${neoTokens.toLocaleString()} | Coder=${coderTokens.toLocaleString()}`,
+    `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
+    `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
+    `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
+    '',
+    '## Completed Steps',
+    ...state.completedSteps.map((name) => {
+      const info = state.steps[name] || {};
+      const extra = [];
+      if (info.runner) extra.push(info.runner);
+      if (info.durationSec != null) extra.push(formatSec(info.durationSec));
+      if (info.verdict) extra.push(`verdict=${info.verdict}`);
+      if (info.skipped) extra.push(`skipped: ${info.reason || 'n/a'}`);
+      return `- \`${name}\`${extra.length ? ` (${extra.join(', ')})` : ''}`;
+    }),
+    '',
+    '## Workspace Git Status',
+    '```text',
+    gitStat || '(clean)',
+    '```',
+    '',
+    '## Key Artifacts',
+    '- Plan: `.ai/plan.md`',
+    ...(fs.existsSync(path.join(cwd, '.ai', 'report.md')) ? ['- Distilled Report: `.ai/report.md`'] : []),
+    ...(state.formalReportPath ? [`- Formal Report: \`${state.formalReportPath}\``] : []),
+    ...(state.archiveDir ? [`- Run Archive: \`${state.archiveDir}\``] : []),
+    '- Audit 1: `.ai/review-1.md`',
+    ...(state.audit2Verdict ? ['- Audit 2: `.ai/review-2.md`'] : []),
+    '- Logs: `.ai/run.log`',
+  ];
+
+  const outPath = path.join(cwd, '.ai', 'summary.md');
+  fs.writeFileSync(outPath, `${lines.join('\n')}\n`, 'utf8');
+  return outPath;
+}
+
+/**
+ * Run the deterministic 6-stage DeepFlow pipeline.
+ * All external tools are injected via `deps` so tests can mock every stage deterministically.
+ */
+export async function runPipeline({
+  cwd,
+  config,
+  mode = 'from-plan',
+  task = '',
+  resume = false,
+  deps,
+}) {
+  const { agy, opencode, orca, git, verify = runVerifySuite, logger } = deps;
+  ensureAiDir(cwd);
+
+  const planPath = path.join(cwd, '.ai', 'plan.md');
+  const taskPath = path.join(cwd, '.ai', 'task.md');
+
+  let state;
+  if (resume) {
+    state = loadState(cwd);
+    if (!state) {
+      throw new Error('No .ai/state.json found to resume. Start with --from-plan or --task.');
+    }
+    state.status = 'running';
+    state.error = null;
+    state.config = {
+      ...state.config,
+      neoModel: config.neoModel,
+      coderModel: config.coderModel,
+      maxRefineRounds: config.maxRefineRounds,
+      maxVerifyRetries: config.maxVerifyRetries,
+      keepWip: config.keepWip,
+    };
+    saveState(cwd, state);
+    logger.step(`Resuming DeepFlow from checkpoint (${state.completedSteps.length} steps already done)`);
+  } else {
+    cleanStaleRunArtifacts(cwd);
+    const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
+    state = createInitialState(config, { task, mode, baseCommit });
+    if (task) {
+      fs.writeFileSync(taskPath, `${task}\n`, 'utf8');
+    }
+    saveState(cwd, state);
+  }
+
+  const isDone = (stepName) => state.completedSteps.includes(stepName);
+
+  const setProgress = (stepName, comment) => {
+    state.currentStep = stepName;
+    saveState(cwd, state);
+    logger.step(`${comment}`);
+    orca.setWorktreeStatus({ comment: `DeepFlow ${comment}`, workspaceStatus: 'in-progress' });
+  };
+
+  const getVerifyInfo = () => {
+    const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+    return resolveVerifyCommands({ cwd, config, planText });
+  };
+
+  const runVerifyWithCircuitBreaker = async (stageLabel, sessionKey) => {
+    const verifyInfo = getVerifyInfo();
+    if (verifyInfo.commands.length === 0) {
+      logger.info(`No verify commands configured/detected (${verifyInfo.source}); skipping verify.`);
+      return { ok: true, verifyInfo, retries: 0 };
+    }
+
+    for (let attempt = 0; attempt <= config.maxVerifyRetries; attempt += 1) {
+      const res = await verify(cwd, verifyInfo.commands, {
+        timeoutMs: config.verifyTimeoutMs,
+        logger,
+      });
+      if (res.ok) {
+        logger.ok(`Verify passed (${verifyInfo.commands.join(' && ')})`);
+        return { ok: true, verifyInfo, retries: attempt };
+      }
+
+      logger.warn(
+        `Verify failed on "${res.failedCommand}" (exit ${res.exitCode}) [attempt ${attempt}/${config.maxVerifyRetries}]`,
+      );
+
+      if (attempt >= config.maxVerifyRetries) {
+        const msg = `Circuit breaker tripped after ${stageLabel}: "${res.failedCommand}" failed ${config.maxVerifyRetries + 1} times. See .ai/verify-error.log`;
+        const err = new Error(msg);
+        err.circuitBroken = true;
+        throw err;
+      }
+
+      orca.setWorktreeStatus({
+        comment: `DeepFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
+        workspaceStatus: 'in-progress',
+      });
+
+      const fixRes = await opencode({
+        cwd,
+        prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
+        model: config.coderModel,
+        sessionId: state.sessions[sessionKey] || null,
+        standalone: config.standalone,
+        title: `DeepFlow verify-fix (${stageLabel} #${attempt + 1})`,
+        timeoutMs: config.stepTimeoutMs,
+        logger,
+      });
+      if (fixRes.sessionId) {
+        state.sessions[sessionKey] = fixRes.sessionId;
+        saveState(cwd, state);
+      }
+    }
+    return { ok: false, verifyInfo, retries: config.maxVerifyRetries };
+  };
+
+  try {
+    // =========================================================================
+    // Stage 1: Initial Plan (Neo) — skipped if --from-plan with existing plan.md
+    // =========================================================================
+    if (!isDone('plan')) {
+      if (mode === 'from-plan' && fs.existsSync(planPath)) {
+        logger.step('[1/6] Using existing .ai/plan.md from interactive alignment');
+        recordStepResult(state, 'plan', { skipped: true, reason: 'existing_plan' });
+        saveState(cwd, state);
+      } else {
+        if (!fs.existsSync(taskPath)) {
+          throw new Error('Missing .ai/task.md and .ai/plan.md. Provide --task or create .ai/plan.md first.');
+        }
+        setProgress('plan', '[1/6] Neo 制定初始计划 (.ai/plan.md)');
+        const res = await agy({
+          cwd,
+          prompt: PROMPTS.neoInitialPlan(),
+          model: config.neoModel,
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+        if (!fs.existsSync(planPath)) {
+          throw new Error('Neo finished planning step but did not create .ai/plan.md');
+        }
+        recordStepResult(state, 'plan', {
+          runner: 'agy',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          conversationId: res.conversationId,
+        });
+        saveState(cwd, state);
+      }
+    }
+
+    // =========================================================================
+    // Stage 2: Challenge & Refine (DeepSeek <-> Neo, up to maxRefineRounds)
+    // =========================================================================
+    for (let round = 1; round <= config.maxRefineRounds; round += 1) {
+      if (state.refineLocked) break;
+
+      const askStep = `refine_${round}_coder`;
+      const ansStep = `refine_${round}_neo`;
+
+      if (!isDone(askStep)) {
+        setProgress(askStep, `[2/6] DeepSeek 方案细化与提问 (Round ${round}/${config.maxRefineRounds})`);
+        const res = await opencode({
+          cwd,
+          prompt: PROMPTS.coderRefine(round, config.maxRefineRounds),
+          model: config.coderModel,
+          sessionId: null,
+          standalone: config.standalone,
+          title: `DeepFlow refine-ask #${round}`,
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+        const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+        const noQuestions = detectNoQuestions(planText, res.text);
+        recordStepResult(state, askStep, {
+          runner: 'opencode',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          sessionId: res.sessionId,
+          noQuestions,
+        });
+
+        if (noQuestions && hasRealLockedPlan(planText)) {
+          logger.ok(`DeepSeek reported NO_QUESTIONS and Locked Plan is ready — locking early after round ${round}`);
+          state.refineLocked = true;
+          recordStepResult(state, ansStep, { skipped: true, reason: 'no_questions_early_lock' });
+          saveState(cwd, state);
+          break;
+        }
+        saveState(cwd, state);
+      }
+
+      if (!state.refineLocked && !isDone(ansStep)) {
+        setProgress(ansStep, `[2/6] Neo 解答并收敛定稿 (Round ${round}/${config.maxRefineRounds})`);
+        const res = await agy({
+          cwd,
+          prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds),
+          model: config.neoModel,
+          schemaName: `refine-answer-r${round}`,
+          schemaObj: REFINE_ANSWER_SCHEMA,
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+        const locked = Boolean(res.structuredOutput?.locked) || round >= config.maxRefineRounds;
+        state.refineLocked = locked;
+        recordStepResult(state, ansStep, {
+          runner: 'agy',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          conversationId: res.conversationId,
+          locked,
+          openCount: res.structuredOutput?.open_count ?? null,
+          summary: res.structuredOutput?.summary ?? null,
+        });
+        saveState(cwd, state);
+        if (locked) {
+          logger.ok(`Plan locked after refine round ${round}`);
+          break;
+        }
+      }
+    }
+
+    // =========================================================================
+    // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker
+    // =========================================================================
+    if (!isDone('implement')) {
+      setProgress('implement', '[3/6] DeepSeek 按 Locked Plan 实施编码');
+      const res = await opencode({
+        cwd,
+        prompt: PROMPTS.coderImplement(),
+        model: config.coderModel,
+        sessionId: state.sessions.coderImpl || null,
+        standalone: config.standalone,
+        title: 'DeepFlow implement',
+        timeoutMs: config.stepTimeoutMs,
+        logger,
+      });
+      if (res.sessionId) {
+        state.sessions.coderImpl = res.sessionId;
+        saveState(cwd, state);
+      }
+      const v = await runVerifyWithCircuitBreaker('implement', 'coderImpl');
+      recordStepResult(state, 'implement', {
+        runner: 'opencode',
+        durationSec: res.durationSec,
+        usage: res.usage,
+        sessionId: res.sessionId,
+        verifyRetries: v.retries,
+      });
+      saveState(cwd, state);
+    }
+
+    // =========================================================================
+    // Stage 4: Objective Self-Review (Fresh DeepSeek Session) + Verify + CP1
+    // =========================================================================
+    if (!isDone('self_review')) {
+      setProgress('self_review', '[4/6] DeepSeek 新会话独立自审与修复');
+      const selfDiffPath = path.join(cwd, '.ai', 'self.diff');
+      git.writeDiffFile(cwd, {
+        fromRef: state.baseCommit,
+        toRef: null,
+        outPath: selfDiffPath,
+        maxChars: config.maxDiffChars,
+      });
+
+      // Intentionally pass sessionId: null so self-review runs in a clean fresh session
+      const res = await opencode({
+        cwd,
+        prompt: PROMPTS.coderSelfReviewFresh(),
+        model: config.coderModel,
+        sessionId: null,
+        standalone: config.standalone,
+        title: 'DeepFlow self-review (fresh)',
+        timeoutMs: config.stepTimeoutMs,
+        logger,
+      });
+      const v = await runVerifyWithCircuitBreaker('self_review', 'coderImpl');
+
+      const cp1 = git.createCheckpoint(cwd, 'checkpoint-1 after self-review');
+      state.checkpoints.cp1 = cp1;
+      recordStepResult(state, 'self_review', {
+        runner: 'opencode',
+        durationSec: res.durationSec,
+        usage: res.usage,
+        sessionId: res.sessionId,
+        verifyRetries: v.retries,
+        checkpoint: cp1,
+      });
+      saveState(cwd, state);
+    }
+
+    // =========================================================================
+    // Stage 5: Audit 1 (Neo) + Fix 1 (DeepSeek) + Verify + CP2
+    // =========================================================================
+    if (!isDone('audit_1')) {
+      setProgress('audit_1', '[5/6] Neo 深度审计 #1');
+      const diffPath = path.join(cwd, '.ai', 'review-1.diff');
+      git.writeDiffFile(cwd, {
+        fromRef: state.baseCommit,
+        toRef: state.checkpoints.cp1,
+        outPath: diffPath,
+        maxChars: config.maxDiffChars,
+      });
+
+      const res = await agy({
+        cwd,
+        prompt: PROMPTS.neoAudit1(),
+        model: config.neoModel,
+        schemaName: 'audit-1-verdict',
+        schemaObj: AUDIT_VERDICT_SCHEMA,
+        timeoutMs: config.stepTimeoutMs,
+        logger,
+      });
+
+      const out = res.structuredOutput || {};
+      const verdict = out.verdict === 'APPROVE' || out.verdict === 'RE_REVIEW' ? out.verdict : 'RE_REVIEW';
+      const blockingCount = Number(out.blocking_count ?? 0);
+      const actionItemsCount = Number(out.action_items_count ?? (verdict === 'RE_REVIEW' ? 1 : 0));
+
+      state.audit1Verdict = verdict;
+      state.audit1BlockingCount = blockingCount;
+      state.audit1HasActionItems = actionItemsCount > 0 || blockingCount > 0 || verdict === 'RE_REVIEW';
+
+      const review1Path = path.join(cwd, '.ai', 'review-1.md');
+      if (!fs.existsSync(review1Path)) {
+        fs.writeFileSync(
+          review1Path,
+          `# Audit 1\n\nVERDICT: ${verdict}\n\n${out.summary || res.text}\n\n${(out.key_issues || []).map((x) => `- ${x}`).join('\n')}\n`,
+          'utf8',
+        );
+      }
+
+      logger.ok(`Audit 1 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount})`);
+      recordStepResult(state, 'audit_1', {
+        runner: 'agy',
+        durationSec: res.durationSec,
+        usage: res.usage,
+        conversationId: res.conversationId,
+        verdict,
+        blockingCount,
+        actionItemsCount,
+        summary: out.summary || null,
+      });
+      saveState(cwd, state);
+    }
+
+    if (!isDone('fix_1')) {
+      if (!state.audit1HasActionItems) {
+        logger.ok('Audit 1 approved with zero action items — skipping Fix 1');
+        state.checkpoints.cp2 = state.checkpoints.cp1;
+        recordStepResult(state, 'fix_1', { skipped: true, reason: 'no_action_items' });
+        saveState(cwd, state);
+      } else {
+        setProgress('fix_1', '[5/6] DeepSeek 按 Audit 1 意见修复');
+        const res = await opencode({
+          cwd,
+          prompt: PROMPTS.coderFixAudit1(),
+          model: config.coderModel,
+          sessionId: state.sessions.coderFix1 || null,
+          standalone: config.standalone,
+          title: 'DeepFlow fix-1',
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+        if (res.sessionId) {
+          state.sessions.coderFix1 = res.sessionId;
+          saveState(cwd, state);
+        }
+        const v = await runVerifyWithCircuitBreaker('fix_1', 'coderFix1');
+        const cp2 = git.createCheckpoint(cwd, 'checkpoint-2 after audit-1 fixes');
+        state.checkpoints.cp2 = cp2;
+        recordStepResult(state, 'fix_1', {
+          runner: 'opencode',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          sessionId: res.sessionId,
+          verifyRetries: v.retries,
+          checkpoint: cp2,
+        });
+        saveState(cwd, state);
+      }
+    }
+
+    // =========================================================================
+    // Stage 6: Conditional Audit 2 (Neo on incremental diff) + Optional Final Fix
+    // =========================================================================
+    const shouldRunAudit2 = config.forceAudit2 || state.audit1Verdict === 'RE_REVIEW';
+
+    if (!isDone('audit_2')) {
+      if (!shouldRunAudit2) {
+        logger.ok(`Audit 1 verdict is ${state.audit1Verdict} — skipping Audit 2`);
+        recordStepResult(state, 'audit_2', { skipped: true, reason: 'audit1_approved' });
+        saveState(cwd, state);
+      } else {
+        setProgress('audit_2', '[6/6] Neo 增量终审 #2');
+        const diffPath = path.join(cwd, '.ai', 'review-2.diff');
+        const hasIncrementalRefs =
+          state.checkpoints.cp1 &&
+          state.checkpoints.cp2 &&
+          state.checkpoints.cp1 !== state.checkpoints.cp2;
+        git.writeDiffFile(cwd, {
+          fromRef: hasIncrementalRefs ? state.checkpoints.cp1 : state.baseCommit,
+          toRef: state.checkpoints.cp2,
+          outPath: diffPath,
+          maxChars: config.maxDiffChars,
+        });
+
+        const res = await agy({
+          cwd,
+          prompt: PROMPTS.neoAudit2(),
+          model: config.neoModel,
+          schemaName: 'audit-2-verdict',
+          schemaObj: AUDIT_VERDICT_SCHEMA,
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+
+        const out = res.structuredOutput || {};
+        const verdict = out.verdict === 'APPROVE' || out.verdict === 'RE_REVIEW' ? out.verdict : 'APPROVE';
+        const blockingCount = Number(out.blocking_count ?? 0);
+        const actionItemsCount = Number(out.action_items_count ?? 0);
+
+        state.audit2Verdict = verdict;
+        const review2Path = path.join(cwd, '.ai', 'review-2.md');
+        if (!fs.existsSync(review2Path)) {
+          fs.writeFileSync(
+            review2Path,
+            `# Audit 2\n\nVERDICT: ${verdict}\n\n${out.summary || res.text}\n\n${(out.key_issues || []).map((x) => `- ${x}`).join('\n')}\n`,
+            'utf8',
+          );
+        }
+
+        logger.ok(`Audit 2 verdict: ${verdict} (blocking=${blockingCount}, actionItems=${actionItemsCount})`);
+        recordStepResult(state, 'audit_2', {
+          runner: 'agy',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          conversationId: res.conversationId,
+          verdict,
+          blockingCount,
+          actionItemsCount,
+          summary: out.summary || null,
+        });
+        saveState(cwd, state);
+      }
+    }
+
+    if (!isDone('fix_2')) {
+      const audit2Info = state.steps.audit_2 || {};
+      const needFix2 =
+        !audit2Info.skipped &&
+        (Number(audit2Info.actionItemsCount || 0) > 0 ||
+          Number(audit2Info.blockingCount || 0) > 0 ||
+          audit2Info.verdict === 'RE_REVIEW');
+
+      if (!needFix2) {
+        recordStepResult(state, 'fix_2', { skipped: true, reason: 'no_audit2_fixes' });
+        saveState(cwd, state);
+      } else {
+        setProgress('fix_2', '[6/6] DeepSeek 终审收尾修复');
+        const res = await opencode({
+          cwd,
+          prompt: PROMPTS.coderFixAudit2(),
+          model: config.coderModel,
+          sessionId: state.sessions.coderFix2 || null,
+          standalone: config.standalone,
+          title: 'DeepFlow fix-2 (final)',
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+        if (res.sessionId) {
+          state.sessions.coderFix2 = res.sessionId;
+          saveState(cwd, state);
+        }
+        const v = await runVerifyWithCircuitBreaker('fix_2', 'coderFix2');
+        const cp3 = git.createCheckpoint(cwd, 'checkpoint-3 after audit-2 final fixes');
+        state.checkpoints.cp3 = cp3;
+        recordStepResult(state, 'fix_2', {
+          runner: 'opencode',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          sessionId: res.sessionId,
+          verifyRetries: v.retries,
+          checkpoint: cp3,
+        });
+        saveState(cwd, state);
+      }
+    }
+
+    // =========================================================================
+    // Finalize: squash WIP checkpoints, distill report, archive, publish formal report
+    // =========================================================================
+    if (!config.keepWip && state.baseCommit) {
+      const resetDone = git.softResetToBase(cwd, state.baseCommit);
+      if (resetDone) {
+        logger.info(`Squashed temporary WIP commits via git reset --soft ${state.baseCommit.slice(0, 8)}`);
+      }
+    }
+
+    const verifyInfo = getVerifyInfo();
+    const gitStat = git.isGitRepo(cwd) ? git.getStatusShort(cwd) : '';
+    const finalStatPath = path.join(cwd, '.ai', 'final-stat.txt');
+    git.writeDiffFile(cwd, {
+      fromRef: state.baseCommit,
+      toRef: null,
+      outPath: finalStatPath,
+      maxChars: 24_000,
+    });
+
+    state.finishedAt = new Date().toISOString();
+    let summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
+
+    const reportPath = path.join(cwd, '.ai', 'report.md');
+    if (config.report !== false && !isDone('report')) {
+      setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)');
+      try {
+        const res = await opencode({
+          cwd,
+          prompt: PROMPTS.coderGenerateReport(),
+          model: config.coderModel,
+          sessionId: null,
+          standalone: config.standalone,
+          title: 'DeepFlow report',
+          timeoutMs: Math.min(config.stepTimeoutMs, 5 * 60 * 1000),
+          logger,
+        });
+        if (!fs.existsSync(reportPath)) {
+          const fallback = (res.text || '').trim() || fs.readFileSync(summaryPath, 'utf8');
+          fs.writeFileSync(reportPath, `${fallback}\n`, 'utf8');
+        }
+        recordStepResult(state, 'report', {
+          runner: 'opencode',
+          durationSec: res.durationSec,
+          usage: res.usage,
+          sessionId: res.sessionId,
+        });
+      } catch (reportErr) {
+        logger.warn(`Report generation failed (non-fatal, falling back to summary): ${reportErr.message}`);
+        fs.writeFileSync(reportPath, fs.readFileSync(summaryPath, 'utf8'), 'utf8');
+        recordStepResult(state, 'report', {
+          fallback: true,
+          warning: reportErr.message,
+        });
+      }
+      saveState(cwd, state);
+    }
+
+    const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
+    const slug = deriveTaskSlug({
+      cwd,
+      planText,
+      task: state.task,
+      explicitSlug: config.slug,
+    });
+    state.slug = slug;
+
+    let formalReportPath = null;
+    if (config.reportDir && fs.existsSync(reportPath)) {
+      const published = publishFormalReport(cwd, {
+        reportDir: config.reportDir,
+        slug,
+        reportPath,
+      });
+      if (published) {
+        formalReportPath = published.displayPath;
+        state.formalReportPath = formalReportPath;
+        logger.ok(`Formal development report written to ${formalReportPath}`);
+      }
+    }
+
+    state.status = 'completed';
+    state.currentStep = null;
+    state.finishedAt = new Date().toISOString();
+    saveState(cwd, state);
+    summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
+
+    let archiveDir = null;
+    if (config.archive !== false) {
+      const archived = archiveRunArtifacts(cwd, { slug });
+      archiveDir = archived.relativeArchiveDir;
+      state.archiveDir = archiveDir;
+      saveState(cwd, state);
+      summaryPath = writeSummaryFile(cwd, state, { verifyInfo, gitStat });
+      // Refresh summary.md and state.json inside the archive so archive pointers are self-consistent
+      fs.copyFileSync(summaryPath, path.join(archived.archiveDir, 'summary.md'));
+      fs.copyFileSync(path.join(cwd, '.ai', 'state.json'), path.join(archived.archiveDir, 'state.json'));
+      logger.info(`Run artifacts archived to ${archiveDir}`);
+    }
+
+    const finalVerdict = state.audit2Verdict || state.audit1Verdict || 'DONE';
+    const doneComment = formalReportPath
+      ? `✅ DeepFlow 完成 (${finalVerdict}) · 报告已写入 ${formalReportPath}`
+      : `✅ DeepFlow 完成 (${finalVerdict}) · 请查收 .ai/report.md 与 git diff`;
+    orca.setWorktreeStatus({
+      comment: doneComment,
+      workspaceStatus: 'in-review',
+      unread: true,
+    });
+    logger.ok(`DeepFlow completed! Summary written to ${summaryPath}`);
+
+    return {
+      state,
+      summaryPath,
+      reportPath: fs.existsSync(reportPath) ? reportPath : null,
+      archiveDir,
+      formalReportPath,
+    };
+  } catch (err) {
+    state.status = err.circuitBroken ? 'circuit_broken' : 'failed';
+    state.error = {
+      step: state.currentStep,
+      message: err.message,
+      at: new Date().toISOString(),
+    };
+    saveState(cwd, state);
+
+    const label = err.circuitBroken ? '⛔ 校验熔断' : '❌ 流程中断';
+    orca.setWorktreeStatus({
+      comment: `${label} (${state.currentStep || 'init'}) · 运行 deepflow --resume 续跑`,
+      workspaceStatus: 'in-progress',
+      unread: true,
+    });
+    logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
+    logger.info('Fix the issue and run `deepflow --resume` to continue from this checkpoint.');
+    throw err;
+  }
+}
