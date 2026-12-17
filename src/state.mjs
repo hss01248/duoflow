@@ -47,7 +47,10 @@ export function ensureGitInfoExclude(cwd) {
   }
 }
 
-export function createInitialState(config, { task = '', mode = 'from-plan', baseCommit = null } = {}) {
+export function createInitialState(
+  config,
+  { task = '', mode = 'from-plan', baseCommit = null, startedDirty = false } = {},
+) {
   const now = new Date().toISOString();
   return {
     version: 1,
@@ -58,6 +61,7 @@ export function createInitialState(config, { task = '', mode = 'from-plan', base
     updatedAt: now,
     finishedAt: null,
     baseCommit,
+    startedDirty,
     checkpoints: {
       cp1: null,
       cp2: null,
@@ -68,11 +72,14 @@ export function createInitialState(config, { task = '', mode = 'from-plan', base
       coderModel: config.coderModel,
       maxRefineRounds: config.maxRefineRounds,
       maxVerifyRetries: config.maxVerifyRetries,
+      maxReplans: config.maxReplans,
       keepWip: config.keepWip,
     },
     completedSteps: [],
     currentStep: null,
     refineLocked: false,
+    replanCount: 0,
+    replans: [],
     audit1Verdict: null,
     audit1BlockingCount: 0,
     audit1HasActionItems: true,

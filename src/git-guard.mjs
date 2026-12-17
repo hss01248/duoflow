@@ -133,6 +133,18 @@ export function softResetToBase(cwd, baseCommit) {
   return true;
 }
 
+/**
+ * Cleanly roll back tracked and untracked business files to `targetRef` while preserving `.ai/`.
+ * Only call when `targetRef` is a safe checkpoint (or clean baseCommit).
+ */
+export function rollbackWorkingTreeTo(cwd, targetRef) {
+  if (!isGitRepo(cwd) || !targetRef) return false;
+  git(cwd, ['reset', '--hard', targetRef]);
+  // Do NOT pass `-x`: keep ignored `.ai/` artifacts intact; also explicitly exclude `.ai` as defense-in-depth.
+  git(cwd, ['clean', '-fd', '-e', '.ai'], { allowFail: true });
+  return true;
+}
+
 export function createGitGuard() {
   return {
     isGitRepo,
@@ -142,5 +154,6 @@ export function createGitGuard() {
     createCheckpoint,
     writeDiffFile,
     softResetToBase,
+    rollbackWorkingTreeTo,
   };
 }

@@ -25,6 +25,7 @@ function parseArgs(argv) {
     coderModel: undefined,
     rounds: undefined,
     verifyRetries: undefined,
+    maxReplans: undefined,
     keepWip: undefined,
     forceAudit2: undefined,
     noStandalone: false,
@@ -51,12 +52,14 @@ function parseArgs(argv) {
     else if (arg === '--no-report') opts.report = false;
     else if (arg === '--no-archive') opts.archive = false;
     else if (arg === '--no-report-dir') opts.reportDir = null;
+    else if (arg === '--no-replan') opts.maxReplans = 0;
     else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
     else if (arg === '--verify' && argv[i + 1]) opts.verify = argv[++i];
     else if (arg === '--neo-model' && argv[i + 1]) opts.neoModel = argv[++i];
     else if (arg === '--coder-model' && argv[i + 1]) opts.coderModel = argv[++i];
     else if (arg === '--rounds' && argv[i + 1]) opts.rounds = Number(argv[++i]);
     else if (arg === '--verify-retries' && argv[i + 1]) opts.verifyRetries = Number(argv[++i]);
+    else if (arg === '--max-replans' && argv[i + 1]) opts.maxReplans = Number(argv[++i]);
     else if (arg === '--report-dir' && argv[i + 1]) opts.reportDir = argv[++i];
     else if (arg === '--slug' && argv[i + 1]) opts.slug = argv[++i];
     else if (arg === '--title' && argv[i + 1]) opts.title = argv[++i];
@@ -92,6 +95,8 @@ OPTIONS
   --verify "<cmd>"                Explicit verify command (overrides .ai/plan.md & auto-detect)
   --no-verify                     Disable verify circuit breaker
   --verify-retries <n>            Max auto-fix retries when verify fails (default: 2)
+  --max-replans <n>               Max bounded Neo replans on blockers/verify exhaustion (default: 1)
+  --no-replan                     Disable Neo bounded replan (circuit break immediately)
   --keep-wip                      Keep temporary deepflow-wip commits instead of soft-resetting
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
@@ -174,6 +179,7 @@ async function main() {
     coderModel: opts.coderModel,
     maxRefineRounds: opts.rounds,
     maxVerifyRetries: opts.verifyRetries,
+    maxReplans: opts.maxReplans,
     verify: opts.verify,
     noVerify: opts.noVerify,
     keepWip: opts.keepWip,

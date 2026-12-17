@@ -6,6 +6,7 @@ export const DEFAULT_CONFIG = {
   coderModel: 'opencode-go/deepseek-v4.1-flash',
   maxRefineRounds: 2,
   maxVerifyRetries: 2,
+  maxReplans: 1,
   keepWip: false,
   standalone: true,
   stepTimeoutMs: 20 * 60 * 1000,
@@ -52,6 +53,7 @@ export function resolveConfig(cwd, cliOverrides = {}) {
 
   merged.maxRefineRounds = clampInt(merged.maxRefineRounds, 0, 5, DEFAULT_CONFIG.maxRefineRounds);
   merged.maxVerifyRetries = clampInt(merged.maxVerifyRetries, 0, 5, DEFAULT_CONFIG.maxVerifyRetries);
+  merged.maxReplans = clampInt(merged.maxReplans, 0, 3, DEFAULT_CONFIG.maxReplans);
   merged.stepTimeoutMs = clampInt(merged.stepTimeoutMs, 10_000, 120 * 60 * 1000, DEFAULT_CONFIG.stepTimeoutMs);
   merged.verifyTimeoutMs = clampInt(merged.verifyTimeoutMs, 5_000, 30 * 60 * 1000, DEFAULT_CONFIG.verifyTimeoutMs);
 

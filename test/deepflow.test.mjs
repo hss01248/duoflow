@@ -412,7 +412,7 @@ test('pipeline: circuit breaker pauses cleanly and --resume skips completed step
       }),
     };
 
-    const config = resolveConfig(dir, { maxVerifyRetries: 1 });
+    const config = resolveConfig(dir, { maxVerifyRetries: 1, maxReplans: 0 });
 
     await assert.rejects(
       () => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }),
@@ -538,6 +538,245 @@ test('pipeline: reportDir publishes formal report and non-fatal report error fal
     assert.ok(fs.existsSync(path.join(dir, formalReportPath)));
     assert.ok(archiveDir && fs.existsSync(path.join(dir, archiveDir, 'report.md')));
     assert.ok(orca.calls.at(-1).comment.includes(formalReportPath));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: passive verify exhaustion escalates to Neo PATCH_PLAN and resumes in fresh coder session', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\nFix parser\n## Verify Commands\n```sh\nnpm test\n```\n## Locked Plan\n1. Update app.js.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let replanned = false;
+    let resumeSessionPassed = 'NOT_CALLED';
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () =>
+        replanned
+          ? { ok: true, skipped: false, results: [] }
+          : { ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] },
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 'ses_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title === 'DeepFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), '// initial attempt\n', 'utf8');
+          return { sessionId: 'ses_stuck', text: 'implemented', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DeepFlow verify-fix')) {
+          assert.equal(opts.sessionId, 'ses_stuck');
+          return { sessionId: 'ses_stuck', text: 'still failing', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DeepFlow replan-resume')) {
+          resumeSessionPassed = opts.sessionId;
+          fs.appendFileSync(path.join(dir, 'app.js'), '// fixed after replan\n', 'utf8');
+          return { sessionId: 'ses_fresh_after_replan', text: 'fixed cleanly', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        return { sessionId: 'ses_other', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'replan-decision-1') {
+          replanned = true;
+          return {
+            text: 'patched',
+            structuredOutput: {
+              decision: 'PATCH_PLAN',
+              root_cause: 'Wrong API signature assumed in Locked Plan',
+              scope_changed: false,
+              handoff_note: 'Use the v2 signature instead.',
+            },
+            conversationId: 'c_replan',
+            durationSec: 1,
+            usage: { total_tokens: 50 },
+          };
+        }
+        return {
+          text: 'ok',
+          structuredOutput: {
+            verdict: 'APPROVE',
+            blocking_count: 0,
+            action_items_count: 0,
+            summary: 'ok',
+            key_issues: [],
+          },
+          conversationId: 'c_audit',
+          durationSec: 1,
+          usage: { total_tokens: 50 },
+        };
+      },
+    };
+
+    const config = resolveConfig(dir, { maxVerifyRetries: 1, maxReplans: 1 });
+    const { state } = await runPipeline({ cwd: dir, config, mode: 'from-plan', deps });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(state.replanCount, 1);
+    assert.equal(state.replans[0].decision, 'PATCH_PLAN');
+    assert.equal(resumeSessionPassed, null, 'replan-resume MUST start a fresh DeepSeek session');
+    const appContent = fs.readFileSync(path.join(dir, 'app.js'), 'utf8');
+    assert.ok(appContent.includes('// initial attempt'), 'PATCH_PLAN keeps prior code changes');
+    assert.ok(appContent.includes('// fixed after replan'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: active NEED_REPLAN + ROLLBACK_AND_REPLAN cleanly resets broken edits while preserving .ai/', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\nRefactor engine\n## Verify Commands\n```sh\nnpm test\n```\n## Locked Plan\n1. Update app.js.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title === 'DeepFlow implement') {
+          // Simulate DeepSeek writing broken code + stray untracked file, then realizing assumption is wrong
+          fs.appendFileSync(path.join(dir, 'app.js'), '// BROKEN_ARCHITECTURE\n', 'utf8');
+          fs.writeFileSync(path.join(dir, 'stray-bad-file.js'), 'broken\n', 'utf8');
+          fs.writeFileSync(path.join(dir, '.ai', 'blocker.md'), 'Target interface is immutable.\n', 'utf8');
+          return { sessionId: 's_bad', text: 'Hit conflict, NEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DeepFlow replan-resume')) {
+          // Verify rollback happened BEFORE fresh coder ran, while .ai/plan.md survived!
+          assert.ok(!fs.existsSync(path.join(dir, 'stray-bad-file.js')), 'stray file must be removed by rollback');
+          assert.ok(
+            !fs.readFileSync(path.join(dir, 'app.js'), 'utf8').includes('BROKEN_ARCHITECTURE'),
+            'tracked broken edit must be reverted by rollback',
+          );
+          assert.ok(fs.existsSync(path.join(dir, '.ai', 'plan.md')), '.ai/plan.md MUST survive rollback');
+          assert.ok(fs.existsSync(path.join(dir, '.ai', 'replan-handoff.md')));
+          fs.appendFileSync(path.join(dir, 'app.js'), '// CLEAN_NEW_APPROACH\n', 'utf8');
+          return { sessionId: 's_good', text: 'implemented clean approach', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        return { sessionId: 's_other', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'replan-decision-1') {
+          return {
+            text: 'rollback',
+            structuredOutput: {
+              decision: 'ROLLBACK_AND_REPLAN',
+              root_cause: 'Adapter pattern required instead of mutating immutable class',
+              scope_changed: true,
+              handoff_note: 'Wrap via adapter in app.js.',
+            },
+            conversationId: 'c_rb',
+            durationSec: 1,
+            usage: { total_tokens: 50 },
+          };
+        }
+        return {
+          text: 'ok',
+          structuredOutput: {
+            verdict: 'APPROVE',
+            blocking_count: 0,
+            action_items_count: 0,
+            summary: 'ok',
+            key_issues: [],
+          },
+          conversationId: 'c_a',
+          durationSec: 1,
+          usage: { total_tokens: 50 },
+        };
+      },
+    };
+
+    const config = resolveConfig(dir, { maxReplans: 1 });
+    const { state } = await runPipeline({ cwd: dir, config, mode: 'from-plan', deps });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(state.replanCount, 1);
+    assert.equal(state.replans[0].decision, 'ROLLBACK_AND_REPLAN');
+    const finalApp = fs.readFileSync(path.join(dir, 'app.js'), 'utf8');
+    assert.ok(finalApp.includes('// CLEAN_NEW_APPROACH'));
+    assert.ok(!finalApp.includes('BROKEN_ARCHITECTURE'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread badge', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\nCall payment API\n## Verify Commands\n```sh\nnpm test\n```\n## Locked Plan\n1. Integrate Stripe payment API client and unit tests.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: false, skipped: false, failedCommand: 'npm test', exitCode: 1, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 's_r', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        return { sessionId: 's_impl', text: 'Missing STRIPE_KEY, NEED_REPLAN', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async (opts) => {
+        if (opts.schemaName === 'replan-decision-1') {
+          return {
+            text: 'abort',
+            structuredOutput: {
+              decision: 'ABORT_TO_HUMAN',
+              root_cause: 'Missing required STRIPE_TEST_KEY environment variable',
+              scope_changed: false,
+              handoff_note: 'Configure STRIPE_TEST_KEY and run deepflow --resume',
+            },
+            conversationId: 'c_abort',
+            durationSec: 1,
+            usage: { total_tokens: 40 },
+          };
+        }
+        throw new Error(`Unexpected agy call: ${opts.schemaName}`);
+      },
+    };
+
+    const config = resolveConfig(dir, { maxReplans: 1 });
+    await assert.rejects(
+      () => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }),
+      /STRIPE_TEST_KEY/,
+    );
+
+    const failedState = loadState(dir);
+    assert.equal(failedState.status, 'circuit_broken');
+    assert.equal(failedState.replanCount, 1);
+    assert.equal(failedState.replans[0].decision, 'ABORT_TO_HUMAN');
+    assert.equal(orca.calls.at(-1).unread, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

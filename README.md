@@ -9,7 +9,7 @@
 2. **阶段 B（全自动确定性闭环）**：在当前 Orca Worktree 的托管终端 Tab 中运行，不阻塞 GUI、不超时，并实时同步进度到 Orca 左侧边栏 Worktree 卡片：
    - **Step 1 `plan`**：从已有 `.ai/plan.md` 开始（或根据 `--task` 由 Neo 生成）。
    - **Step 2 `refine`（最多 2 轮，支持早停）**：DeepSeek 读代码 + `.ai/plan.md` 提工程疑问；若返回 `NO_QUESTIONS` 且 `Locked Plan` 已就绪则提前锁定，否则 Neo 回答并结构化拍板。
-   - **Step 3 `implement` + 校验熔断器**：DeepSeek 按 `Locked Plan` 编码 → 自动运行项目构建/检查/测试命令 → 失败时把 `.ai/verify-error.log` 喂回同一会话自动修复（默认最多 2 次），超限熔断并点亮 Orca 未读红点。
+   - **Step 3 `implement` + 校验熔断 + 受控动态重规划（Bounded Replan）**：DeepSeek 按 `Locked Plan` 编码 → 自动运行项目构建/检查/测试命令 → 失败时把 `.ai/verify-error.log` 喂回同一会话自动修复（默认最多 2 次）；若连修未果或 DeepSeek 触及 `## Replan Triggers` 主动举手（`NEED_REPLAN` / `.ai/blocker.md`），自动将现场打包回弹给 Neo 做三路结构化裁决（`PATCH_PLAN` 原地修订 / `ROLLBACK_AND_REPLAN` 干净回滚换路 / `ABORT_TO_HUMAN` 停机喊人，默认上限 `maxReplans=1`），并强制开全新 DeepSeek 会话按新计划重试；超限才彻底熔断并点亮 Orca 未读红点。
    - **Step 4 `self_review`（强制新开干净会话）**：生成 `.ai/self.diff` → 不带 session ID 启新 DeepSeek 会话做独立自审修复 → 复验通过后打临时 `checkpoint-1`。
    - **Step 5 `audit_1` + `fix_1`**：Neo 使用 `--json-schema` 审查 `base..checkpoint-1` 写入 `.ai/review-1.md` 并给出确定性 `APPROVE | RE_REVIEW` → DeepSeek 修复并复验，打 `checkpoint-2`。
    - **Step 6 条件 `audit_2` + `fix_2`**：仅当 Audit 1 为 `RE_REVIEW` 时，Neo 只审增量 `checkpoint-1..checkpoint-2`；必要时 DeepSeek 终修。
@@ -56,7 +56,7 @@ deepflow --status
 
 ## 配置优先级
 
-1. CLI 参数：`--neo-model`、`--coder-model`、`--rounds`、`--verify "<cmd>"`、`--no-verify`、`--verify-retries`、`--report-dir <dir>`、`--no-report-dir`、`--slug <name>`、`--no-report`、`--no-archive`、`--keep-wip`、`--force-audit-2`
+1. CLI 参数：`--neo-model`、`--coder-model`、`--rounds`、`--verify "<cmd>"`、`--no-verify`、`--verify-retries`、`--max-replans <n>`、`--no-replan`、`--report-dir <dir>`、`--no-report-dir`、`--slug <name>`、`--no-report`、`--no-archive`、`--keep-wip`、`--force-audit-2`
 2. 项目级配置文件 `.ai/flow.json`（可选）：
    ```json
    {
@@ -64,6 +64,7 @@ deepflow --status
      "coderModel": "opencode-go/deepseek-v4.1-flash",
      "maxRefineRounds": 2,
      "maxVerifyRetries": 2,
+     "maxReplans": 1,
      "verify": ["npm run typecheck", "npm test"],
      "reportDir": "docs/dev-reports"
    }

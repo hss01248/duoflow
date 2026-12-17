@@ -11,6 +11,7 @@ import {
   AUDIT_VERDICT_SCHEMA,
   PROMPTS,
   REFINE_ANSWER_SCHEMA,
+  REPLAN_DECISION_SCHEMA,
 } from './prompts.mjs';
 import { extractMarkdownSection, resolveVerifyCommands, runVerifySuite } from './verify.mjs';
 import {
@@ -32,6 +33,20 @@ export function detectNoQuestions(planText, replyText = '') {
   const section = extractMarkdownSection(planText, /^open\s+questions\b/i);
   if (!section) return false;
   return /\bNO_QUESTIONS\b/i.test(section);
+}
+
+export function detectBlockerEscalation(cwd, replyText = '') {
+  if (/\bNEED_REPLAN\b/i.test(replyText || '')) {
+    return { triggered: true, reason: 'coder_signaled_NEED_REPLAN' };
+  }
+  const blockerPath = path.join(cwd, '.ai', 'blocker.md');
+  if (fs.existsSync(blockerPath)) {
+    const content = fs.readFileSync(blockerPath, 'utf8').trim();
+    if (content.length > 0) {
+      return { triggered: true, reason: 'coder_wrote_blocker_md' };
+    }
+  }
+  return { triggered: false, reason: null };
 }
 
 function formatSec(sec) {
@@ -66,6 +81,7 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
     `- **Total Active Model/Verify Time**: ${formatSec(totalSec)}`,
     `- **Models**: Neo=\`${state.config.neoModel}\` | Coder=\`${state.config.coderModel}\``,
     `- **Token Totals**: Neo=${neoTokens.toLocaleString()} | Coder=${coderTokens.toLocaleString()}`,
+    `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
     `- **Audit 1 Verdict**: \`${state.audit1Verdict || 'N/A'}\` (blocking: ${state.audit1BlockingCount})`,
     `- **Audit 2 Verdict**: \`${state.audit2Verdict || 'SKIPPED'}\``,
     `- **Verify Commands (${verifyInfo.source})**: ${verifyInfo.commands.length > 0 ? verifyInfo.commands.map((c) => `\`${c}\``).join(', ') : '(none)'}`,
@@ -80,6 +96,16 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
       if (info.skipped) extra.push(`skipped: ${info.reason || 'n/a'}`);
       return `- \`${name}\`${extra.length ? ` (${extra.join(', ')})` : ''}`;
     }),
+    ...(state.replans && state.replans.length > 0
+      ? [
+          '',
+          '## Replan History',
+          ...state.replans.map(
+            (r, idx) =>
+              `- #${idx + 1} [\`${r.stage}\`] **${r.decision}** (${r.trigger}): ${r.rootCause || 'n/a'}`,
+          ),
+        ]
+      : []),
     '',
     '## Workspace Git Status',
     '```text',
@@ -133,14 +159,18 @@ export async function runPipeline({
       coderModel: config.coderModel,
       maxRefineRounds: config.maxRefineRounds,
       maxVerifyRetries: config.maxVerifyRetries,
+      maxReplans: config.maxReplans,
       keepWip: config.keepWip,
     };
+    state.replanCount = state.replanCount || 0;
+    state.replans = state.replans || [];
     saveState(cwd, state);
     logger.step(`Resuming DeepFlow from checkpoint (${state.completedSteps.length} steps already done)`);
   } else {
     cleanStaleRunArtifacts(cwd);
     const baseCommit = git.isGitRepo(cwd) ? git.getHeadCommit(cwd) : null;
-    state = createInitialState(config, { task, mode, baseCommit });
+    const startedDirty = git.isGitRepo(cwd) ? git.hasWorkingChanges(cwd) : false;
+    state = createInitialState(config, { task, mode, baseCommit, startedDirty });
     if (task) {
       fs.writeFileSync(taskPath, `${task}\n`, 'utf8');
     }
@@ -161,55 +191,267 @@ export async function runPipeline({
     return resolveVerifyCommands({ cwd, config, planText });
   };
 
-  const runVerifyWithCircuitBreaker = async (stageLabel, sessionKey) => {
-    const verifyInfo = getVerifyInfo();
-    if (verifyInfo.commands.length === 0) {
-      logger.info(`No verify commands configured/detected (${verifyInfo.source}); skipping verify.`);
-      return { ok: true, verifyInfo, retries: 0 };
+  const performBoundedReplan = async ({
+    stageLabel,
+    triggerReason,
+    sessionKey,
+    rollbackRef = null,
+    canSafeRollback = false,
+  }) => {
+    if ((state.replanCount || 0) >= config.maxReplans) {
+      const msg = `Circuit breaker tripped during ${stageLabel} (${triggerReason}); replan budget exhausted (${state.replanCount}/${config.maxReplans}). See .ai/verify-error.log or .ai/blocker.md`;
+      const err = new Error(msg);
+      err.circuitBroken = true;
+      throw err;
     }
 
-    for (let attempt = 0; attempt <= config.maxVerifyRetries; attempt += 1) {
-      const res = await verify(cwd, verifyInfo.commands, {
-        timeoutMs: config.verifyTimeoutMs,
-        logger,
-      });
-      if (res.ok) {
-        logger.ok(`Verify passed (${verifyInfo.commands.join(' && ')})`);
-        return { ok: true, verifyInfo, retries: attempt };
-      }
+    state.replanCount = (state.replanCount || 0) + 1;
+    const replanNum = state.replanCount;
+    const stepId = `replan_${replanNum}_${stageLabel}`;
+    saveState(cwd, state);
 
-      logger.warn(
-        `Verify failed on "${res.failedCommand}" (exit ${res.exitCode}) [attempt ${attempt}/${config.maxVerifyRetries}]`,
-      );
+    logger.warn(
+      `Escalating to Neo for bounded replan ${replanNum}/${config.maxReplans} (${stageLabel}: ${triggerReason})`,
+    );
+    orca.setWorktreeStatus({
+      comment: `DeepFlow 🔁 遇阻回弹 Neo 动态重规划 (${replanNum}/${config.maxReplans})`,
+      workspaceStatus: 'in-progress',
+    });
 
-      if (attempt >= config.maxVerifyRetries) {
-        const msg = `Circuit breaker tripped after ${stageLabel}: "${res.failedCommand}" failed ${config.maxVerifyRetries + 1} times. See .ai/verify-error.log`;
-        const err = new Error(msg);
-        err.circuitBroken = true;
-        throw err;
-      }
+    const contextDiffPath = path.join(cwd, '.ai', 'replan-context.diff');
+    git.writeDiffFile(cwd, {
+      fromRef: rollbackRef || state.baseCommit,
+      toRef: null,
+      outPath: contextDiffPath,
+      maxChars: config.maxDiffChars,
+    });
 
-      orca.setWorktreeStatus({
-        comment: `DeepFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
-        workspaceStatus: 'in-progress',
-      });
+    const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
+    const neoRes = await agy({
+      cwd,
+      prompt: PROMPTS.neoReplan({ stageLabel, triggerReason, canRollback }),
+      model: config.neoModel,
+      schemaName: `replan-decision-${replanNum}`,
+      schemaObj: REPLAN_DECISION_SCHEMA,
+      timeoutMs: config.stepTimeoutMs,
+      logger,
+    });
 
-      const fixRes = await opencode({
-        cwd,
-        prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
-        model: config.coderModel,
-        sessionId: state.sessions[sessionKey] || null,
-        standalone: config.standalone,
-        title: `DeepFlow verify-fix (${stageLabel} #${attempt + 1})`,
-        timeoutMs: config.stepTimeoutMs,
-        logger,
-      });
-      if (fixRes.sessionId) {
-        state.sessions[sessionKey] = fixRes.sessionId;
-        saveState(cwd, state);
+    const out = neoRes.structuredOutput || {};
+    const validDecisions = new Set(['PATCH_PLAN', 'ROLLBACK_AND_REPLAN', 'ABORT_TO_HUMAN']);
+    const decision = validDecisions.has(out.decision) ? out.decision : 'ABORT_TO_HUMAN';
+    const rootCause = out.root_cause || neoRes.text || 'Unspecified blocker';
+    const handoffNote = out.handoff_note || rootCause;
+    const scopeChanged = Boolean(out.scope_changed);
+
+    const handoffPath = path.join(cwd, '.ai', 'replan-handoff.md');
+    fs.writeFileSync(
+      handoffPath,
+      [
+        `# Replan #${replanNum} (${stageLabel})`,
+        '',
+        `- **Trigger**: ${triggerReason}`,
+        `- **Decision**: \`${decision}\``,
+        `- **Scope Changed**: ${scopeChanged}`,
+        `- **Root Cause**: ${rootCause}`,
+        '',
+        '## Handoff Instructions for DeepSeek',
+        handoffNote,
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Clear stale blocker.md so the next fresh coder turn does not re-trigger falsely
+    const blockerPath = path.join(cwd, '.ai', 'blocker.md');
+    if (fs.existsSync(blockerPath)) {
+      try {
+        fs.unlinkSync(blockerPath);
+      } catch {
+        // ignore
       }
     }
-    return { ok: false, verifyInfo, retries: config.maxVerifyRetries };
+
+    const record = {
+      at: new Date().toISOString(),
+      stage: stageLabel,
+      trigger: triggerReason,
+      decision,
+      rootCause,
+      scopeChanged,
+    };
+    state.replans = state.replans || [];
+    state.replans.push(record);
+    recordStepResult(state, stepId, {
+      runner: 'agy',
+      durationSec: neoRes.durationSec,
+      usage: neoRes.usage,
+      conversationId: neoRes.conversationId,
+      decision,
+      rootCause,
+      scopeChanged,
+    });
+    saveState(cwd, state);
+
+    logger.ok(`Neo replan #${replanNum} decision: ${decision} — ${rootCause}`);
+
+    if (decision === 'ABORT_TO_HUMAN') {
+      const err = new Error(`Neo requested human intervention (${stageLabel}): ${rootCause}`);
+      err.circuitBroken = true;
+      throw err;
+    }
+
+    if (decision === 'ROLLBACK_AND_REPLAN') {
+      if (canRollback) {
+        git.rollbackWorkingTreeTo(cwd, rollbackRef);
+        logger.info(`Rolled back stage workspace cleanly to ${rollbackRef.slice(0, 8)} (preserving .ai/)`);
+      } else {
+        logger.warn(
+          'ROLLBACK_AND_REPLAN requested but safe git rollback is unavailable (dirty initial tree or no ref); continuing with PATCH_PLAN semantics.',
+        );
+      }
+    }
+
+    // Always drop the stuck DeepSeek session and start a fresh session with the revised plan
+    state.sessions[sessionKey] = null;
+    saveState(cwd, state);
+
+    orca.setWorktreeStatus({
+      comment: `DeepFlow 🔁 DeepSeek 新会话按修订计划重试 (${stageLabel})`,
+      workspaceStatus: 'in-progress',
+    });
+
+    const freshRes = await opencode({
+      cwd,
+      prompt: PROMPTS.coderResumeAfterReplan({ stageLabel, decision }),
+      model: config.coderModel,
+      sessionId: null,
+      standalone: config.standalone,
+      title: `DeepFlow replan-resume #${replanNum} (${stageLabel})`,
+      timeoutMs: config.stepTimeoutMs,
+      logger,
+    });
+    if (freshRes.sessionId) {
+      state.sessions[sessionKey] = freshRes.sessionId;
+      saveState(cwd, state);
+    }
+    return freshRes;
+  };
+
+  const runCoderStageWithVerifyAndReplan = async ({
+    stageLabel,
+    sessionKey,
+    initialPrompt,
+    initialTitle,
+    forceFreshInitial = false,
+    rollbackRef = null,
+    canSafeRollback = false,
+  }) => {
+    let lastCoderRes = await opencode({
+      cwd,
+      prompt: initialPrompt,
+      model: config.coderModel,
+      sessionId: forceFreshInitial ? null : state.sessions[sessionKey] || null,
+      standalone: config.standalone,
+      title: initialTitle,
+      timeoutMs: config.stepTimeoutMs,
+      logger,
+    });
+    if (lastCoderRes.sessionId && !forceFreshInitial) {
+      state.sessions[sessionKey] = lastCoderRes.sessionId;
+      saveState(cwd, state);
+    }
+
+    let totalVerifyRetries = 0;
+    let stageReplans = 0;
+
+    while (true) {
+      // 1. Active escalation check (DeepSeek explicitly raised NEED_REPLAN or wrote .ai/blocker.md)
+      const activeBlocker = detectBlockerEscalation(cwd, lastCoderRes.text);
+      if (activeBlocker.triggered) {
+        stageReplans += 1;
+        lastCoderRes = await performBoundedReplan({
+          stageLabel,
+          triggerReason: activeBlocker.reason,
+          sessionKey,
+          rollbackRef,
+          canSafeRollback,
+        });
+        continue;
+      }
+
+      // 2. Verify suite + same-session auto-fix loop
+      const verifyInfo = getVerifyInfo();
+      if (verifyInfo.commands.length === 0) {
+        logger.info(`No verify commands configured/detected (${verifyInfo.source}); skipping verify.`);
+        return { coderRes: lastCoderRes, verifyInfo, retries: totalVerifyRetries, replans: stageReplans };
+      }
+
+      let passed = false;
+      let escalationReason = null;
+
+      for (let attempt = 0; attempt <= config.maxVerifyRetries; attempt += 1) {
+        const res = await verify(cwd, verifyInfo.commands, {
+          timeoutMs: config.verifyTimeoutMs,
+          logger,
+        });
+        if (res.ok) {
+          logger.ok(`Verify passed (${verifyInfo.commands.join(' && ')})`);
+          passed = true;
+          break;
+        }
+
+        logger.warn(
+          `Verify failed on "${res.failedCommand}" (exit ${res.exitCode}) [attempt ${attempt}/${config.maxVerifyRetries}]`,
+        );
+
+        if (attempt >= config.maxVerifyRetries) {
+          escalationReason = `verify_failed:${res.failedCommand} (exit ${res.exitCode})`;
+          break;
+        }
+
+        totalVerifyRetries += 1;
+        orca.setWorktreeStatus({
+          comment: `DeepFlow ⚠️ 校验失败，DeepSeek 自动修复 (${attempt + 1}/${config.maxVerifyRetries})`,
+          workspaceStatus: 'in-progress',
+        });
+
+        const fixRes = await opencode({
+          cwd,
+          prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
+          model: config.coderModel,
+          sessionId: state.sessions[sessionKey] || null,
+          standalone: config.standalone,
+          title: `DeepFlow verify-fix (${stageLabel} #${attempt + 1})`,
+          timeoutMs: config.stepTimeoutMs,
+          logger,
+        });
+        lastCoderRes = fixRes;
+        if (fixRes.sessionId) {
+          state.sessions[sessionKey] = fixRes.sessionId;
+          saveState(cwd, state);
+        }
+
+        const midBlocker = detectBlockerEscalation(cwd, fixRes.text);
+        if (midBlocker.triggered) {
+          escalationReason = midBlocker.reason;
+          break;
+        }
+      }
+
+      if (passed) {
+        return { coderRes: lastCoderRes, verifyInfo, retries: totalVerifyRetries, replans: stageReplans };
+      }
+
+      // 3. Passive escalation to Neo bounded replan (or circuit break if budget exhausted)
+      stageReplans += 1;
+      lastCoderRes = await performBoundedReplan({
+        stageLabel,
+        triggerReason: escalationReason || 'verify_exhausted',
+        sessionKey,
+        rollbackRef,
+        canSafeRollback,
+      });
+    }
   };
 
   try {
@@ -318,31 +560,25 @@ export async function runPipeline({
     }
 
     // =========================================================================
-    // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker
+    // Stage 3: Implement (DeepSeek) + Verify Circuit Breaker + Bounded Replan
     // =========================================================================
     if (!isDone('implement')) {
       setProgress('implement', '[3/6] DeepSeek 按 Locked Plan 实施编码');
-      const res = await opencode({
-        cwd,
-        prompt: PROMPTS.coderImplement(),
-        model: config.coderModel,
-        sessionId: state.sessions.coderImpl || null,
-        standalone: config.standalone,
-        title: 'DeepFlow implement',
-        timeoutMs: config.stepTimeoutMs,
-        logger,
+      const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+        stageLabel: 'implement',
+        sessionKey: 'coderImpl',
+        initialPrompt: PROMPTS.coderImplement(),
+        initialTitle: 'DeepFlow implement',
+        rollbackRef: state.baseCommit,
+        canSafeRollback: Boolean(state.baseCommit && !state.startedDirty),
       });
-      if (res.sessionId) {
-        state.sessions.coderImpl = res.sessionId;
-        saveState(cwd, state);
-      }
-      const v = await runVerifyWithCircuitBreaker('implement', 'coderImpl');
       recordStepResult(state, 'implement', {
         runner: 'opencode',
-        durationSec: res.durationSec,
-        usage: res.usage,
-        sessionId: res.sessionId,
-        verifyRetries: v.retries,
+        durationSec: coderRes.durationSec,
+        usage: coderRes.usage,
+        sessionId: coderRes.sessionId,
+        verifyRetries: retries,
+        replans,
       });
       saveState(cwd, state);
     }
@@ -360,27 +596,26 @@ export async function runPipeline({
         maxChars: config.maxDiffChars,
       });
 
-      // Intentionally pass sessionId: null so self-review runs in a clean fresh session
-      const res = await opencode({
-        cwd,
-        prompt: PROMPTS.coderSelfReviewFresh(),
-        model: config.coderModel,
-        sessionId: null,
-        standalone: config.standalone,
-        title: 'DeepFlow self-review (fresh)',
-        timeoutMs: config.stepTimeoutMs,
-        logger,
+      // Intentionally pass forceFreshInitial: true so self-review runs in a clean fresh session
+      const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+        stageLabel: 'self_review',
+        sessionKey: 'coderImpl',
+        initialPrompt: PROMPTS.coderSelfReviewFresh(),
+        initialTitle: 'DeepFlow self-review (fresh)',
+        forceFreshInitial: true,
+        rollbackRef: state.baseCommit,
+        canSafeRollback: false,
       });
-      const v = await runVerifyWithCircuitBreaker('self_review', 'coderImpl');
 
       const cp1 = git.createCheckpoint(cwd, 'checkpoint-1 after self-review');
       state.checkpoints.cp1 = cp1;
       recordStepResult(state, 'self_review', {
         runner: 'opencode',
-        durationSec: res.durationSec,
-        usage: res.usage,
-        sessionId: res.sessionId,
-        verifyRetries: v.retries,
+        durationSec: coderRes.durationSec,
+        usage: coderRes.usage,
+        sessionId: coderRes.sessionId,
+        verifyRetries: retries,
+        replans,
         checkpoint: cp1,
       });
       saveState(cwd, state);
@@ -449,29 +684,23 @@ export async function runPipeline({
         saveState(cwd, state);
       } else {
         setProgress('fix_1', '[5/6] DeepSeek 按 Audit 1 意见修复');
-        const res = await opencode({
-          cwd,
-          prompt: PROMPTS.coderFixAudit1(),
-          model: config.coderModel,
-          sessionId: state.sessions.coderFix1 || null,
-          standalone: config.standalone,
-          title: 'DeepFlow fix-1',
-          timeoutMs: config.stepTimeoutMs,
-          logger,
+        const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+          stageLabel: 'fix_1',
+          sessionKey: 'coderFix1',
+          initialPrompt: PROMPTS.coderFixAudit1(),
+          initialTitle: 'DeepFlow fix-1',
+          rollbackRef: state.checkpoints.cp1,
+          canSafeRollback: Boolean(state.checkpoints.cp1),
         });
-        if (res.sessionId) {
-          state.sessions.coderFix1 = res.sessionId;
-          saveState(cwd, state);
-        }
-        const v = await runVerifyWithCircuitBreaker('fix_1', 'coderFix1');
         const cp2 = git.createCheckpoint(cwd, 'checkpoint-2 after audit-1 fixes');
         state.checkpoints.cp2 = cp2;
         recordStepResult(state, 'fix_1', {
           runner: 'opencode',
-          durationSec: res.durationSec,
-          usage: res.usage,
-          sessionId: res.sessionId,
-          verifyRetries: v.retries,
+          durationSec: coderRes.durationSec,
+          usage: coderRes.usage,
+          sessionId: coderRes.sessionId,
+          verifyRetries: retries,
+          replans,
           checkpoint: cp2,
         });
         saveState(cwd, state);
@@ -555,29 +784,23 @@ export async function runPipeline({
         saveState(cwd, state);
       } else {
         setProgress('fix_2', '[6/6] DeepSeek 终审收尾修复');
-        const res = await opencode({
-          cwd,
-          prompt: PROMPTS.coderFixAudit2(),
-          model: config.coderModel,
-          sessionId: state.sessions.coderFix2 || null,
-          standalone: config.standalone,
-          title: 'DeepFlow fix-2 (final)',
-          timeoutMs: config.stepTimeoutMs,
-          logger,
+        const { coderRes, retries, replans } = await runCoderStageWithVerifyAndReplan({
+          stageLabel: 'fix_2',
+          sessionKey: 'coderFix2',
+          initialPrompt: PROMPTS.coderFixAudit2(),
+          initialTitle: 'DeepFlow fix-2 (final)',
+          rollbackRef: state.checkpoints.cp2,
+          canSafeRollback: Boolean(state.checkpoints.cp2),
         });
-        if (res.sessionId) {
-          state.sessions.coderFix2 = res.sessionId;
-          saveState(cwd, state);
-        }
-        const v = await runVerifyWithCircuitBreaker('fix_2', 'coderFix2');
         const cp3 = git.createCheckpoint(cwd, 'checkpoint-3 after audit-2 final fixes');
         state.checkpoints.cp3 = cp3;
         recordStepResult(state, 'fix_2', {
           runner: 'opencode',
-          durationSec: res.durationSec,
-          usage: res.usage,
-          sessionId: res.sessionId,
-          verifyRetries: v.retries,
+          durationSec: coderRes.durationSec,
+          usage: coderRes.usage,
+          sessionId: coderRes.sessionId,
+          verifyRetries: retries,
+          replans,
           checkpoint: cp3,
         });
         saveState(cwd, state);

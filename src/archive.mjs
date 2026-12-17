@@ -8,6 +8,8 @@ const ARCHIVE_FILES = [
   'plan.md',
   'review-1.md',
   'review-2.md',
+  'blocker.md',
+  'replan-handoff.md',
   'summary.md',
   'report.md',
   'state.json',
@@ -104,6 +106,9 @@ export function cleanStaleRunArtifacts(cwd) {
   const staleFiles = [
     'review-1.md',
     'review-2.md',
+    'blocker.md',
+    'replan-handoff.md',
+    'replan-context.diff',
     'report.md',
     'summary.md',
     'verify-error.log',
