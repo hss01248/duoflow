@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createTypedError, killProcessTree } from '../retry.mjs';
+import { createActivityReporter } from '../activity-reporter.mjs';
 
 export function resolveAgyBin() {
   if (process.env.AGY_BIN && fs.existsSync(process.env.AGY_BIN)) {
@@ -56,6 +57,42 @@ export function parseAgyJsonOutput(stdout) {
   }
 }
 
+export function parseAgyStreamJson(stdout) {
+  const trimmed = (stdout || '').trim();
+  if (!trimmed) {
+    throw createTypedError('agy returned empty stdout', { kind: 'parse_error', retryable: true });
+  }
+
+  let resultObj = null;
+  let lastConversationId = null;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('{')) continue;
+    try {
+      const evt = JSON.parse(line);
+      if (evt.conversation_id) lastConversationId = evt.conversation_id;
+      if (evt.event === 'result' && evt.result && typeof evt.result === 'object') {
+        resultObj = evt.result;
+      } else if (!evt.event && (evt.status || evt.response !== undefined || evt.structured_output !== undefined)) {
+        // Backward-compatible with plain `--output-format json`
+        resultObj = evt;
+      }
+    } catch {
+      // ignore non-json noise line
+    }
+  }
+
+  if (resultObj) {
+    if (!resultObj.conversation_id && lastConversationId) {
+      resultObj.conversation_id = lastConversationId;
+    }
+    return resultObj;
+  }
+
+  return parseAgyJsonOutput(stdout);
+}
+
 export async function runAgyPrint({
   cwd,
   prompt,
@@ -65,7 +102,8 @@ export async function runAgyPrint({
   schemaObj = null,
   conversationId = null,
   timeoutMs = 45 * 60 * 1000,
-  idleTimeoutMs = 15 * 60 * 1000,
+  idleTimeoutMs = 5 * 60 * 1000,
+  verbose = false,
   logger = null,
 }) {
   const bin = resolveAgyBin();
@@ -76,7 +114,7 @@ export async function runAgyPrint({
     model,
     '--dangerously-skip-permissions',
     '--output-format',
-    'json',
+    'stream-json',
     '--disable-slash-commands',
   ];
 
@@ -101,15 +139,24 @@ export async function runAgyPrint({
     logger.info(`Running agy (${model})${schemaName ? ` [schema:${schemaName}]` : ''}...`);
   }
 
-  // agy --output-format json buffers output until the turn finishes, so allow a generous idle floor
-  const effectiveIdleMs = idleTimeoutMs > 0 ? Math.max(idleTimeoutMs, 15 * 60 * 1000) : 0;
-  const { code, stdout, stderr, hardTimedOut, idleTimedOut } = await spawnCollect(bin, args, {
+  const reporter = createActivityReporter({
+    label: 'Neo',
+    cwd,
+    logger,
+    verbose,
+  });
+
+  // With stream-json, agy emits live step_update events during tool calls and thinking turns
+  const effectiveIdleMs = idleTimeoutMs > 0 ? Math.max(idleTimeoutMs, 5 * 60 * 1000) : 0;
+  const { code, stdout, stderr, hardTimedOut, idleTimedOut } = await spawnStreamAgy(bin, args, {
     cwd,
     timeoutMs,
     idleTimeoutMs: effectiveIdleMs,
+    reporter,
     logger,
-    tag: 'agy',
   });
+
+  reporter.flush({ includeSummary: false });
 
   const durationSec = (Date.now() - startedAt) / 1000;
   if (idleTimedOut) {
@@ -128,7 +175,7 @@ export async function runAgyPrint({
     throw new Error(`agy exited with code ${code}: ${(stderr || stdout).trim().slice(0, 800)}`);
   }
 
-  const parsed = parseAgyJsonOutput(stdout);
+  const parsed = parseAgyStreamJson(stdout);
   if (parsed.status && parsed.status !== 'SUCCESS') {
     throw new Error(`agy status=${parsed.status}: ${parsed.error || parsed.response || ''}`);
   }
@@ -169,7 +216,7 @@ export async function runAgyInteractive({ cwd, initialPrompt, model = 'gemini-4-
   });
 }
 
-function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, tag }) {
+function spawnStreamAgy(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, reporter, logger }) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       cwd,
@@ -179,15 +226,22 @@ function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, ta
 
     let stdout = '';
     let stderr = '';
+    let lineBuf = '';
     let hardTimedOut = false;
     let idleTimedOut = false;
     const startedAt = Date.now();
+    let lastEventAt = startedAt;
 
+    // Only print a quiet heartbeat when Neo has been thinking silently for >= 45s without emitting a step event
     const heartbeatTimer = logger
       ? setInterval(() => {
-          const elapsed = Math.round((Date.now() - startedAt) / 1000);
-          logger.info(`  [Neo thinking... ${elapsed}s]`);
-        }, 30_000)
+          const now = Date.now();
+          if (now - lastEventAt >= 42_000) {
+            const elapsed = Math.round((now - startedAt) / 1000);
+            logger.info(`  [Neo thinking... ${elapsed}s]`);
+            lastEventAt = now;
+          }
+        }, 15_000)
       : null;
 
     let idleTimer = null;
@@ -217,18 +271,47 @@ function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, ta
       if (heartbeatTimer) clearInterval(heartbeatTimer);
     };
 
+    const handleLine = (trimmed) => {
+      if (!trimmed) return;
+      if (logger) logger.raw(`[agy:out] ${trimmed}\n`);
+      if (!trimmed.startsWith('{')) return;
+      try {
+        const evt = JSON.parse(trimmed);
+        lastEventAt = Date.now();
+        if (evt.event === 'step_update' && evt.step_update) {
+          const step = evt.step_update;
+          if (step.step_type === 'tool' && step.state === 'DONE') {
+            reporter.recordTool({
+              tool: step.tool_name || step.tool_info?.name || 'tool',
+              input: step.tool_info?.parameters || {},
+              status: step.tool_info?.error ? 'error' : 'completed',
+            });
+          } else if (step.step_type === 'agent_response' && step.state === 'DONE' && step.text_delta) {
+            reporter.recordMessage(step.text_delta);
+          }
+        }
+      } catch {
+        // ignore non-json line
+      }
+    };
+
     child.stdout.on('data', (chunk) => {
       resetIdleTimer();
       const s = chunk.toString('utf8');
       stdout += s;
-      if (logger) logger.raw(`[${tag}:out] ${s}`);
+      lineBuf += s;
+      const lines = lineBuf.split(/\r?\n/);
+      lineBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        handleLine(line.trim());
+      }
     });
 
     child.stderr.on('data', (chunk) => {
       resetIdleTimer();
       const s = chunk.toString('utf8');
       stderr += s;
-      if (logger) logger.raw(`[${tag}:err] ${s}`);
+      if (logger) logger.raw(`[agy:err] ${s}`);
     });
 
     child.on('error', (err) => {
@@ -237,6 +320,7 @@ function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, ta
     });
 
     child.on('close', (code) => {
+      if (lineBuf.trim()) handleLine(lineBuf.trim());
       clearTimers();
       resolve({ code: code ?? 1, stdout, stderr, hardTimedOut, idleTimedOut });
     });

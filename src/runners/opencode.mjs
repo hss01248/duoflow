@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { createTypedError, killProcessTree } from '../retry.mjs';
+import { createActivityReporter } from '../activity-reporter.mjs';
 
 /**
  * Resolve the native opencode.exe binary directly on Windows so we bypass
@@ -205,6 +206,7 @@ export async function runOpencode({
   title = null,
   timeoutMs = 45 * 60 * 1000,
   idleTimeoutMs = 5 * 60 * 1000,
+  verbose = false,
   onSessionId = null,
   logger = null,
 }) {
@@ -228,6 +230,13 @@ export async function runOpencode({
       `Running opencode (${model})${sessionId ? ` [session:${sessionId.slice(0, 12)}...]` : ' [fresh session]'}...`,
     );
   }
+
+  const reporter = createActivityReporter({
+    label: 'DeepSeek',
+    cwd,
+    logger,
+    verbose,
+  });
 
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
@@ -293,12 +302,13 @@ export async function runOpencode({
             }
           }
           if (logger && evt.type === 'tool_use' && evt.part?.tool) {
-            logger.info(`  [DeepSeek] ${formatToolUseSummary(evt.part, cwd)}`);
+            reporter.recordTool({
+              tool: evt.part.tool,
+              input: evt.part.state?.input || {},
+              status: evt.part.state?.status || 'completed',
+            });
           } else if (logger && evt.type === 'text' && evt.part?.text) {
-            const snippet = formatTextSnippet(evt.part.text);
-            if (snippet) {
-              logger.info(`  [DeepSeek msg] ${snippet}`);
-            }
+            reporter.recordMessage(evt.part.text);
           }
         } catch {
           // ignore non-json line
@@ -320,6 +330,7 @@ export async function runOpencode({
 
     child.on('close', (code) => {
       clearTimers();
+      reporter.flush({ includeSummary: code === 0 && !idleTimedOut && !hardTimedOut });
       const durationSec = (Date.now() - startedAt) / 1000;
       const parsed = parseOpencodeNdjson(stdout);
       const finalSessionId = parsed.sessionId || detectedSessionId;

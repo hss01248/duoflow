@@ -7,8 +7,9 @@ import { execFileSync } from 'node:child_process';
 
 import { resolveConfig } from '../src/config.mjs';
 import { createLogger, formatLocalTime, loadState } from '../src/state.mjs';
-import { parseAgyJsonOutput } from '../src/runners/agy.mjs';
+import { parseAgyJsonOutput, parseAgyStreamJson } from '../src/runners/agy.mjs';
 import { formatTextSnippet, formatToolUseSummary, parseOpencodeNdjson } from '../src/runners/opencode.mjs';
+import { createActivityReporter, isReadOnlyShellCommand } from '../src/activity-reporter.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import {
   detectProjectVerifyCommands,
@@ -1093,4 +1094,86 @@ test('detectBlockerEscalation and detectNoQuestions ignore negated inline prose 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('parseAgyStreamJson extracts result and structured_output from stream-json NDJSON', () => {
+  const ndjson = [
+    JSON.stringify({ event: 'init', conversation_id: 'conv_stream_1', init: { model: 'gemini-4-neon-high' } }),
+    JSON.stringify({
+      event: 'step_update',
+      step_update: { step_type: 'tool', state: 'DONE', tool_name: 'read_file' },
+    }),
+    JSON.stringify({
+      event: 'result',
+      result: {
+        status: 'SUCCESS',
+        response: '{"verdict":"APPROVE"}',
+        structured_output: { verdict: 'APPROVE', blocking_count: 0 },
+        duration_seconds: 12.5,
+      },
+    }),
+  ].join('\n');
+
+  const parsed = parseAgyStreamJson(ndjson);
+  assert.equal(parsed.conversation_id, 'conv_stream_1');
+  assert.equal(parsed.structured_output.verdict, 'APPROVE');
+  assert.equal(parsed.duration_seconds, 12.5);
+});
+
+test('createActivityReporter collapses consecutive same-file edits and readonly inspections while highlighting key actions', () => {
+  const lines = [];
+  const fakeLogger = { info: (m) => lines.push(m) };
+  const cwd = path.resolve('D:/repo/app');
+
+  assert.equal(isReadOnlyShellCommand("sed -n '1,100p' frontend/app.js"), true);
+  assert.equal(isReadOnlyShellCommand('grep -rn "foo" backend/app'), true);
+  assert.equal(isReadOnlyShellCommand('cat >> frontend/style.css << EOF'), false);
+  assert.equal(isReadOnlyShellCommand('pytest test/test_gallery.py -q'), false);
+
+  const reporter = createActivityReporter({
+    label: 'DeepSeek',
+    cwd,
+    logger: fakeLogger,
+    verbose: false,
+    inspectBatchSize: 6,
+    nowFn: () => 1000,
+  });
+
+  // 4 consecutive readonly calls should collapse into a single inspecting line once an edit starts
+  reporter.recordTool({ tool: 'read', input: { path: path.join(cwd, 'frontend/app.js') } });
+  reporter.recordTool({ tool: 'shell', input: { command: "sed -n '1,120p' frontend/app.js" } });
+  reporter.recordTool({ tool: 'shell', input: { command: 'grep -n "render" frontend/app.js' } });
+  reporter.recordTool({ tool: 'read', input: { path: path.join(cwd, 'frontend/share.js') } });
+  assert.equal(lines.length, 0, 'readonly burst stays buffered until threshold or action switch');
+
+  // 3 consecutive edits to the same file should merge into ONE line
+  reporter.recordTool({
+    tool: 'edit',
+    input: { path: path.join(cwd, 'frontend/app.js'), oldString: 'a', newString: 'a\nb' },
+  });
+  reporter.recordTool({
+    tool: 'edit',
+    input: { path: path.join(cwd, 'frontend/app.js'), oldString: 'c\nd', newString: 'c\nd\ne\nf' },
+  });
+  reporter.recordTool({
+    tool: 'edit',
+    input: { path: path.join(cwd, 'frontend/app.js'), oldString: 'x', newString: 'y' },
+  });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /inspecting 4 items \(last: frontend\/share\.js\)/);
+
+  // Test command flushes merged edit and prints immediately
+  reporter.recordTool({ tool: 'shell', input: { command: 'pytest test/test_gallery.py -q' } });
+  assert.equal(lines.length, 3);
+  assert.match(lines[1], /edit frontend\/app\.js \(3 edits, \+7\/-4 lines\)/);
+  assert.match(lines[2], /shell: pytest test\/test_gallery\.py -q/);
+
+  // Write prints immediately, and raw JSON message is suppressed
+  reporter.recordTool({ tool: 'write', input: { path: path.join(cwd, '.ai/review-1.md'), content: 'a\nb' } });
+  reporter.recordMessage('{"verdict":"APPROVE"}');
+  assert.equal(lines.length, 4);
+  assert.match(lines[3], /write \.ai\/review-1\.md \(2 lines\)/);
+
+  reporter.flush({ includeSummary: true });
+  assert.match(lines.at(-1), /summary: 2 files \(3 edits, 1 writes\)/);
 });

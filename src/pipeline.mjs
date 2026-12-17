@@ -256,6 +256,7 @@ export async function runPipeline({
           schemaObj,
           timeoutMs,
           idleTimeoutMs: config.idleTimeoutMs,
+          verbose: config.verbose,
           logger,
         }),
     });
@@ -334,6 +335,7 @@ export async function runPipeline({
           title: attempt > 0 ? `${title} [retry #${attempt}]` : title,
           timeoutMs,
           idleTimeoutMs: config.idleTimeoutMs,
+          verbose: config.verbose,
           onSessionId: (sid) => {
             if (!sid) return;
             capturedSessionId = sid;

@@ -22,6 +22,7 @@ export const DEFAULT_CONFIG = {
   archive: true,
   reportDir: 'docs/dev-reports',
   slug: null,
+  verbose: false,
 };
 
 export function readFlowConfig(cwd) {

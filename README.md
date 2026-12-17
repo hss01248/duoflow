@@ -248,6 +248,7 @@ duoflow --init-plan
 | `--report-dir <dir>` / `--no-report-dir` | `docs/dev-reports` | 正式开发报告输出目录（支持相对路径或绝对路径如 Obsidian 目录） |
 | `--slug <name>` | 自动推导 | 自定义归档目录与正式报告文件名短名 |
 | `--no-report` / `--no-archive` | 均开启 | 跳过精炼报告生成或跳过 `.ai/archive/` 归档 |
+| `--verbose` / `-v` | `false` | 逐条打印所有读写与命令工具调用（默认开启高信噪比聚合：自动合并同文件连续编辑与只读探索） |
 | `--force-audit-2` | `false` | 即使 Audit 1 为 `APPROVE` 也强制执行 Neo Audit 2 |
 | `--keep-wip` | `false` | 保留临时 `duoflow-wip` commits（默认收尾 `git reset --soft` 还原干净 diff） |
 | `--no-standalone` | `false` | OpenCode 连接后台服务而非 `--standalone`（默认 `--standalone` 保障多 Worktree 隔离） |
@@ -268,8 +269,9 @@ duoflow/
 │   ├── verify.mjs            # 4 层 Verify 命令解析与执行
 │   ├── git-guard.mjs         # WIP checkpoint、增量 diff 提取、安全回滚与 soft reset
 │   ├── archive.mjs           # Slug 推导、旧热态清理、.ai/archive/ 归档与正式报告发布
+│   ├── activity-reporter.mjs # 高信噪比终端进度聚合器（合并连续同文件编辑与只读探索）
 │   └── runners/
-│       ├── agy.mjs           # 封装 agy.exe（无 BOM --json-schema、-p、-i、思考心跳）
+│       ├── agy.mjs           # 封装 agy.exe（stream-json 实时流式输出、无 BOM --json-schema、-p、-i）
 │       ├── opencode.mjs      # 直调原生 opencode.exe（关 stdin 防挂起、NDJSON 实时解析）
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
 ├── skill/duoflow/SKILL.md    # Orca GUI /duoflow 交接技能

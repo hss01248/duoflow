@@ -36,6 +36,7 @@ function parseArgs(argv) {
     archive: undefined,
     reportDir: undefined,
     slug: undefined,
+    verbose: undefined,
     title: 'DuoFlow',
   };
 
@@ -56,6 +57,7 @@ function parseArgs(argv) {
     else if (arg === '--no-archive') opts.archive = false;
     else if (arg === '--no-report-dir') opts.reportDir = null;
     else if (arg === '--no-replan') opts.maxReplans = 0;
+    else if (arg === '--verbose' || arg === '-v') opts.verbose = true;
     else if (arg === '--task' && argv[i + 1]) opts.task = argv[++i];
     else if (arg === '--verify' && argv[i + 1]) opts.verify = argv[++i];
     else if (arg === '--neo-model' && argv[i + 1]) opts.neoModel = argv[++i];
@@ -113,6 +115,7 @@ OPTIONS
   --slug <name>                   Custom slug for archive folder and report filename
   --no-report                     Skip generating distilled .ai/report.md
   --no-archive                    Skip archiving artifacts under .ai/archive/
+  --verbose, -v                   Print every individual read/edit/shell tool call without collapsing
   --no-standalone                 Connect opencode to background service instead of --standalone
   --title "<tab title>"           Orca managed terminal tab title when using --spawn
   -h, --help                      Show this help
@@ -201,6 +204,7 @@ async function main() {
     archive: opts.archive,
     reportDir: opts.reportDir,
     slug: opts.slug,
+    verbose: opts.verbose,
   });
 
   // Spawn inside a managed Orca terminal tab in the active worktree (instant return, zero GUI timeout)
