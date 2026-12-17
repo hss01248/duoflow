@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createTypedError, killProcessTree } from '../retry.mjs';
 
 /**
  * Resolve the native opencode.exe binary directly on Windows so we bypass
@@ -113,7 +114,9 @@ export async function runOpencode({
   sessionId = null,
   standalone = true,
   title = null,
-  timeoutMs = 20 * 60 * 1000,
+  timeoutMs = 45 * 60 * 1000,
+  idleTimeoutMs = 5 * 60 * 1000,
+  onSessionId = null,
   logger = null,
 }) {
   const bin = resolveOpencodeBin();
@@ -147,21 +150,38 @@ export async function runOpencode({
     let stdout = '';
     let stderr = '';
     let lineBuf = '';
-    let timedOut = false;
+    let hardTimedOut = false;
+    let idleTimedOut = false;
+    let detectedSessionId = sessionId || null;
 
-    const timer =
+    let idleTimer = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (idleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          killProcessTree(child);
+        }, idleTimeoutMs);
+      }
+    };
+
+    const hardTimer =
       timeoutMs > 0
         ? setTimeout(() => {
-            timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
+            hardTimedOut = true;
+            killProcessTree(child);
           }, timeoutMs)
         : null;
 
+    resetIdleTimer();
+
+    const clearTimers = () => {
+      if (hardTimer) clearTimeout(hardTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+    };
+
     child.stdout.on('data', (chunk) => {
+      resetIdleTimer();
       const s = chunk.toString('utf8');
       stdout += s;
       lineBuf += s;
@@ -173,6 +193,16 @@ export async function runOpencode({
         if (logger) logger.raw(`[opencode:out] ${trimmed}\n`);
         try {
           const evt = JSON.parse(trimmed);
+          if (evt.sessionID && evt.sessionID !== detectedSessionId) {
+            detectedSessionId = evt.sessionID;
+            if (onSessionId) {
+              try {
+                onSessionId(detectedSessionId);
+              } catch {
+                // ignore callback errors
+              }
+            }
+          }
           if (logger && evt.type === 'tool_use' && evt.part?.tool) {
             logger.info(`  [DeepSeek tool] ${evt.part.tool}`);
           }
@@ -183,38 +213,61 @@ export async function runOpencode({
     });
 
     child.stderr.on('data', (chunk) => {
+      resetIdleTimer();
       const s = chunk.toString('utf8');
       stderr += s;
       if (logger) logger.raw(`[opencode:err] ${s}`);
     });
 
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
+      clearTimers();
       reject(err);
     });
 
     child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
+      clearTimers();
       const durationSec = (Date.now() - startedAt) / 1000;
-      if (timedOut) {
-        reject(new Error(`opencode timed out after ${Math.round(timeoutMs / 1000)}s`));
+      const parsed = parseOpencodeNdjson(stdout);
+      const finalSessionId = parsed.sessionId || detectedSessionId;
+
+      if (idleTimedOut) {
+        reject(
+          createTypedError(
+            `opencode stalled with no output for ${Math.round(idleTimeoutMs / 1000)}s`,
+            { kind: 'timeout_idle', retryable: true, sessionId: finalSessionId },
+          ),
+        );
         return;
       }
-      const parsed = parseOpencodeNdjson(stdout);
+      if (hardTimedOut) {
+        reject(
+          createTypedError(
+            `opencode reached max step timeout after ${Math.round(timeoutMs / 1000)}s`,
+            { kind: 'timeout_hard', retryable: true, sessionId: finalSessionId },
+          ),
+        );
+        return;
+      }
       if (code !== 0) {
         reject(
-          new Error(
+          createTypedError(
             `opencode exited with code ${code}: ${(parsed.errors.join('; ') || stderr || stdout).trim().slice(0, 800)}`,
+            { sessionId: finalSessionId },
           ),
         );
         return;
       }
       if (parsed.errors.length > 0 && !parsed.text) {
-        reject(new Error(`opencode error event: ${parsed.errors.join('; ')}`));
+        reject(
+          createTypedError(`opencode error event: ${parsed.errors.join('; ')}`, {
+            sessionId: finalSessionId,
+          }),
+        );
         return;
       }
       resolve({
         ...parsed,
+        sessionId: finalSessionId,
         durationSec,
       });
     });

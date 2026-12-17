@@ -7,9 +7,12 @@ export const DEFAULT_CONFIG = {
   maxRefineRounds: 2,
   maxVerifyRetries: 2,
   maxReplans: 1,
+  maxTransientRetries: 2,
+  retryBackoffMs: 5000,
   keepWip: false,
   standalone: true,
-  stepTimeoutMs: 20 * 60 * 1000,
+  stepTimeoutMs: 45 * 60 * 1000,
+  idleTimeoutMs: 5 * 60 * 1000,
   verifyTimeoutMs: 5 * 60 * 1000,
   maxDiffChars: 120_000,
   verify: null,
@@ -54,7 +57,15 @@ export function resolveConfig(cwd, cliOverrides = {}) {
   merged.maxRefineRounds = clampInt(merged.maxRefineRounds, 0, 5, DEFAULT_CONFIG.maxRefineRounds);
   merged.maxVerifyRetries = clampInt(merged.maxVerifyRetries, 0, 5, DEFAULT_CONFIG.maxVerifyRetries);
   merged.maxReplans = clampInt(merged.maxReplans, 0, 3, DEFAULT_CONFIG.maxReplans);
-  merged.stepTimeoutMs = clampInt(merged.stepTimeoutMs, 10_000, 120 * 60 * 1000, DEFAULT_CONFIG.stepTimeoutMs);
+  merged.maxTransientRetries = clampInt(
+    merged.maxTransientRetries,
+    0,
+    5,
+    DEFAULT_CONFIG.maxTransientRetries,
+  );
+  merged.retryBackoffMs = clampInt(merged.retryBackoffMs, 0, 60_000, DEFAULT_CONFIG.retryBackoffMs);
+  merged.stepTimeoutMs = clampInt(merged.stepTimeoutMs, 10_000, 180 * 60 * 1000, DEFAULT_CONFIG.stepTimeoutMs);
+  merged.idleTimeoutMs = clampInt(merged.idleTimeoutMs, 10_000, 60 * 60 * 1000, DEFAULT_CONFIG.idleTimeoutMs);
   merged.verifyTimeoutMs = clampInt(merged.verifyTimeoutMs, 5_000, 30 * 60 * 1000, DEFAULT_CONFIG.verifyTimeoutMs);
 
   return merged;

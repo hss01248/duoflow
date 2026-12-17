@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { createTypedError, killProcessTree } from '../retry.mjs';
 
 export function resolveAgyBin() {
   if (process.env.AGY_BIN && fs.existsSync(process.env.AGY_BIN)) {
@@ -30,7 +31,7 @@ export function resolveAgyBin() {
 export function parseAgyJsonOutput(stdout) {
   const trimmed = (stdout || '').trim();
   if (!trimmed) {
-    throw new Error('agy returned empty stdout');
+    throw createTypedError('agy returned empty stdout', { kind: 'parse_error', retryable: true });
   }
 
   try {
@@ -48,7 +49,10 @@ export function parseAgyJsonOutput(stdout) {
         }
       }
     }
-    throw new Error(`Failed to parse agy JSON output: ${trimmed.slice(0, 400)}`);
+    throw createTypedError(`Failed to parse agy JSON output: ${trimmed.slice(0, 400)}`, {
+      kind: 'parse_error',
+      retryable: true,
+    });
   }
 }
 
@@ -60,7 +64,8 @@ export async function runAgyPrint({
   schemaName = null,
   schemaObj = null,
   conversationId = null,
-  timeoutMs = 20 * 60 * 1000,
+  timeoutMs = 45 * 60 * 1000,
+  idleTimeoutMs = 15 * 60 * 1000,
   logger = null,
 }) {
   const bin = resolveAgyBin();
@@ -96,16 +101,28 @@ export async function runAgyPrint({
     logger.info(`Running agy (${model})${schemaName ? ` [schema:${schemaName}]` : ''}...`);
   }
 
-  const { code, stdout, stderr, timedOut } = await spawnCollect(bin, args, {
+  // agy --output-format json buffers output until the turn finishes, so allow a generous idle floor
+  const effectiveIdleMs = idleTimeoutMs > 0 ? Math.max(idleTimeoutMs, 15 * 60 * 1000) : 0;
+  const { code, stdout, stderr, hardTimedOut, idleTimedOut } = await spawnCollect(bin, args, {
     cwd,
     timeoutMs,
+    idleTimeoutMs: effectiveIdleMs,
     logger,
     tag: 'agy',
   });
 
   const durationSec = (Date.now() - startedAt) / 1000;
-  if (timedOut) {
-    throw new Error(`agy timed out after ${Math.round(timeoutMs / 1000)}s`);
+  if (idleTimedOut) {
+    throw createTypedError(`agy stalled with no output for ${Math.round(effectiveIdleMs / 1000)}s`, {
+      kind: 'timeout_idle',
+      retryable: true,
+    });
+  }
+  if (hardTimedOut) {
+    throw createTypedError(`agy timed out after ${Math.round(timeoutMs / 1000)}s`, {
+      kind: 'timeout_hard',
+      retryable: true,
+    });
   }
   if (code !== 0) {
     throw new Error(`agy exited with code ${code}: ${(stderr || stdout).trim().slice(0, 800)}`);
@@ -152,7 +169,7 @@ export async function runAgyInteractive({ cwd, initialPrompt, model = 'gemini-4-
   });
 }
 
-function spawnCollect(bin, args, { cwd, timeoutMs, logger, tag }) {
+function spawnCollect(bin, args, { cwd, timeoutMs, idleTimeoutMs = 0, logger, tag }) {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       cwd,
@@ -162,40 +179,57 @@ function spawnCollect(bin, args, { cwd, timeoutMs, logger, tag }) {
 
     let stdout = '';
     let stderr = '';
-    let timedOut = false;
+    let hardTimedOut = false;
+    let idleTimedOut = false;
 
-    const timer =
+    let idleTimer = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (idleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          idleTimedOut = true;
+          killProcessTree(child);
+        }, idleTimeoutMs);
+      }
+    };
+
+    const hardTimer =
       timeoutMs > 0
         ? setTimeout(() => {
-            timedOut = true;
-            try {
-              child.kill('SIGTERM');
-            } catch {
-              // ignore
-            }
+            hardTimedOut = true;
+            killProcessTree(child);
           }, timeoutMs)
         : null;
 
+    resetIdleTimer();
+
+    const clearTimers = () => {
+      if (hardTimer) clearTimeout(hardTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+    };
+
     child.stdout.on('data', (chunk) => {
+      resetIdleTimer();
       const s = chunk.toString('utf8');
       stdout += s;
       if (logger) logger.raw(`[${tag}:out] ${s}`);
     });
 
     child.stderr.on('data', (chunk) => {
+      resetIdleTimer();
       const s = chunk.toString('utf8');
       stderr += s;
       if (logger) logger.raw(`[${tag}:err] ${s}`);
     });
 
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
+      clearTimers();
       reject(err);
     });
 
     child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
-      resolve({ code: code ?? 1, stdout, stderr, timedOut });
+      clearTimers();
+      resolve({ code: code ?? 1, stdout, stderr, hardTimedOut, idleTimedOut });
     });
   });
 }

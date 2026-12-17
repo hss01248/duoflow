@@ -20,6 +20,7 @@ import {
   deriveTaskSlug,
   publishFormalReport,
 } from './archive.mjs';
+import { withSmartRetry } from './retry.mjs';
 
 export function hasRealLockedPlan(planText) {
   const section = extractMarkdownSection(planText, /^locked\s+plan$/i);
@@ -139,7 +140,7 @@ export async function runPipeline({
   resume = false,
   deps,
 }) {
-  const { agy, opencode, orca, git, verify = runVerifySuite, logger } = deps;
+  const { agy, opencode, orca, git, verify = runVerifySuite, logger, sleep } = deps;
   ensureAiDir(cwd);
 
   const planPath = path.join(cwd, '.ai', 'plan.md');
@@ -186,6 +187,131 @@ export async function runPipeline({
     orca.setWorktreeStatus({ comment: `DeepFlow ${comment}`, workspaceStatus: 'in-progress' });
   };
 
+  const callAgy = async ({
+    stageLabel,
+    prompt,
+    schemaName = null,
+    schemaObj = null,
+    timeoutMs = config.stepTimeoutMs,
+  }) =>
+    withSmartRetry({
+      maxRetries: config.maxTransientRetries,
+      baseBackoffMs: config.retryBackoffMs,
+      sleepFn: sleep,
+      onRetry: ({ nextAttempt, maxRetries, info, delayMs }) => {
+        logger.warn(
+          `[RETRY ${nextAttempt}/${maxRetries}] agy (${stageLabel}) hit ${info.category}: ${info.reason} — retrying in ${Math.round(delayMs / 1000)}s`,
+        );
+        orca.setWorktreeStatus({
+          comment: `DeepFlow ⏳ Neo 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
+          workspaceStatus: 'in-progress',
+        });
+      },
+      fn: () =>
+        agy({
+          cwd,
+          prompt,
+          model: config.neoModel,
+          schemaName,
+          schemaObj,
+          timeoutMs,
+          idleTimeoutMs: config.idleTimeoutMs,
+          logger,
+        }),
+    });
+
+  const callOpencode = async ({
+    stageLabel,
+    sessionKey = null,
+    prompt,
+    title,
+    initialSessionId = null,
+    timeoutMs = config.stepTimeoutMs,
+  }) => {
+    let capturedSessionId = initialSessionId || null;
+
+    const res = await withSmartRetry({
+      maxRetries: config.maxTransientRetries,
+      baseBackoffMs: config.retryBackoffMs,
+      sleepFn: sleep,
+      onRetry: ({ nextAttempt, maxRetries, info, delayMs, err }) => {
+        if (err?.sessionId && !capturedSessionId) {
+          capturedSessionId = err.sessionId;
+        }
+        if (sessionKey && capturedSessionId) {
+          state.sessions[sessionKey] = capturedSessionId;
+          saveState(cwd, state);
+        }
+        const willFresh = info.category === 'timeout_idle' && nextAttempt >= 2;
+        const modeNote = willFresh
+          ? 'switching to fresh session'
+          : capturedSessionId
+            ? `resuming session ${capturedSessionId.slice(0, 12)}...`
+            : 'restarting';
+        logger.warn(
+          `[RETRY ${nextAttempt}/${maxRetries}] opencode (${stageLabel}) hit ${info.category}: ${info.reason} — ${modeNote} in ${Math.round(delayMs / 1000)}s`,
+        );
+        orca.setWorktreeStatus({
+          comment: `DeepFlow ⏳ DeepSeek 异常重试 (${nextAttempt}/${maxRetries}): ${info.category}`,
+          workspaceStatus: 'in-progress',
+        });
+      },
+      fn: ({ attempt, lastError, lastClassification }) => {
+        let attemptSessionId = initialSessionId;
+        let attemptPrompt = prompt;
+
+        if (attempt > 0) {
+          const category = lastClassification?.category || 'transient';
+          const reason = `${category}: ${lastError?.message || 'interrupted'}`;
+          // If idle-stalled twice in a row, drop the potentially stuck session and start fresh
+          const forceFreshOnRetry = category === 'timeout_idle' && attempt >= 2;
+
+          if (forceFreshOnRetry) {
+            attemptSessionId = null;
+            attemptPrompt = PROMPTS.coderContinueAfterInterrupt({
+              stageLabel,
+              reason,
+              freshSession: true,
+            });
+          } else if (capturedSessionId) {
+            attemptSessionId = capturedSessionId;
+            attemptPrompt = PROMPTS.coderContinueAfterInterrupt({
+              stageLabel,
+              reason,
+              freshSession: false,
+            });
+          }
+        }
+
+        return opencode({
+          cwd,
+          prompt: attemptPrompt,
+          model: config.coderModel,
+          sessionId: attemptSessionId,
+          standalone: config.standalone,
+          title: attempt > 0 ? `${title} [retry #${attempt}]` : title,
+          timeoutMs,
+          idleTimeoutMs: config.idleTimeoutMs,
+          onSessionId: (sid) => {
+            if (!sid) return;
+            capturedSessionId = sid;
+            if (sessionKey) {
+              state.sessions[sessionKey] = sid;
+              saveState(cwd, state);
+            }
+          },
+          logger,
+        });
+      },
+    });
+
+    if (res.sessionId && sessionKey) {
+      state.sessions[sessionKey] = res.sessionId;
+      saveState(cwd, state);
+    }
+    return res;
+  };
+
   const getVerifyInfo = () => {
     const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
     return resolveVerifyCommands({ cwd, config, planText });
@@ -227,14 +353,11 @@ export async function runPipeline({
     });
 
     const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
-    const neoRes = await agy({
-      cwd,
+    const neoRes = await callAgy({
+      stageLabel: `replan_${replanNum}`,
       prompt: PROMPTS.neoReplan({ stageLabel, triggerReason, canRollback }),
-      model: config.neoModel,
       schemaName: `replan-decision-${replanNum}`,
       schemaObj: REPLAN_DECISION_SCHEMA,
-      timeoutMs: config.stepTimeoutMs,
-      logger,
     });
 
     const out = neoRes.structuredOutput || {};
@@ -320,20 +443,13 @@ export async function runPipeline({
       workspaceStatus: 'in-progress',
     });
 
-    const freshRes = await opencode({
-      cwd,
+    const freshRes = await callOpencode({
+      stageLabel: `${stageLabel}_replan_${replanNum}`,
+      sessionKey,
       prompt: PROMPTS.coderResumeAfterReplan({ stageLabel, decision }),
-      model: config.coderModel,
-      sessionId: null,
-      standalone: config.standalone,
+      initialSessionId: null,
       title: `DeepFlow replan-resume #${replanNum} (${stageLabel})`,
-      timeoutMs: config.stepTimeoutMs,
-      logger,
     });
-    if (freshRes.sessionId) {
-      state.sessions[sessionKey] = freshRes.sessionId;
-      saveState(cwd, state);
-    }
     return freshRes;
   };
 
@@ -346,20 +462,13 @@ export async function runPipeline({
     rollbackRef = null,
     canSafeRollback = false,
   }) => {
-    let lastCoderRes = await opencode({
-      cwd,
+    let lastCoderRes = await callOpencode({
+      stageLabel,
+      sessionKey: forceFreshInitial ? null : sessionKey,
       prompt: initialPrompt,
-      model: config.coderModel,
-      sessionId: forceFreshInitial ? null : state.sessions[sessionKey] || null,
-      standalone: config.standalone,
+      initialSessionId: forceFreshInitial ? null : state.sessions[sessionKey] || null,
       title: initialTitle,
-      timeoutMs: config.stepTimeoutMs,
-      logger,
     });
-    if (lastCoderRes.sessionId && !forceFreshInitial) {
-      state.sessions[sessionKey] = lastCoderRes.sessionId;
-      saveState(cwd, state);
-    }
 
     let totalVerifyRetries = 0;
     let stageReplans = 0;
@@ -415,21 +524,14 @@ export async function runPipeline({
           workspaceStatus: 'in-progress',
         });
 
-        const fixRes = await opencode({
-          cwd,
+        const fixRes = await callOpencode({
+          stageLabel: `${stageLabel}_verify_fix_${attempt + 1}`,
+          sessionKey,
           prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
-          model: config.coderModel,
-          sessionId: state.sessions[sessionKey] || null,
-          standalone: config.standalone,
+          initialSessionId: state.sessions[sessionKey] || null,
           title: `DeepFlow verify-fix (${stageLabel} #${attempt + 1})`,
-          timeoutMs: config.stepTimeoutMs,
-          logger,
         });
         lastCoderRes = fixRes;
-        if (fixRes.sessionId) {
-          state.sessions[sessionKey] = fixRes.sessionId;
-          saveState(cwd, state);
-        }
 
         const midBlocker = detectBlockerEscalation(cwd, fixRes.text);
         if (midBlocker.triggered) {
@@ -468,12 +570,9 @@ export async function runPipeline({
           throw new Error('Missing .ai/task.md and .ai/plan.md. Provide --task or create .ai/plan.md first.');
         }
         setProgress('plan', '[1/6] Neo 制定初始计划 (.ai/plan.md)');
-        const res = await agy({
-          cwd,
+        const res = await callAgy({
+          stageLabel: 'plan',
           prompt: PROMPTS.neoInitialPlan(),
-          model: config.neoModel,
-          timeoutMs: config.stepTimeoutMs,
-          logger,
         });
         if (!fs.existsSync(planPath)) {
           throw new Error('Neo finished planning step but did not create .ai/plan.md');
@@ -499,15 +598,11 @@ export async function runPipeline({
 
       if (!isDone(askStep)) {
         setProgress(askStep, `[2/6] DeepSeek 方案细化与提问 (Round ${round}/${config.maxRefineRounds})`);
-        const res = await opencode({
-          cwd,
+        const res = await callOpencode({
+          stageLabel: askStep,
           prompt: PROMPTS.coderRefine(round, config.maxRefineRounds),
-          model: config.coderModel,
-          sessionId: null,
-          standalone: config.standalone,
+          initialSessionId: null,
           title: `DeepFlow refine-ask #${round}`,
-          timeoutMs: config.stepTimeoutMs,
-          logger,
         });
         const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
         const noQuestions = detectNoQuestions(planText, res.text);
@@ -531,14 +626,11 @@ export async function runPipeline({
 
       if (!state.refineLocked && !isDone(ansStep)) {
         setProgress(ansStep, `[2/6] Neo 解答并收敛定稿 (Round ${round}/${config.maxRefineRounds})`);
-        const res = await agy({
-          cwd,
+        const res = await callAgy({
+          stageLabel: ansStep,
           prompt: PROMPTS.neoRefineAnswer(round, config.maxRefineRounds),
-          model: config.neoModel,
           schemaName: `refine-answer-r${round}`,
           schemaObj: REFINE_ANSWER_SCHEMA,
-          timeoutMs: config.stepTimeoutMs,
-          logger,
         });
         const locked = Boolean(res.structuredOutput?.locked) || round >= config.maxRefineRounds;
         state.refineLocked = locked;
@@ -634,14 +726,11 @@ export async function runPipeline({
         maxChars: config.maxDiffChars,
       });
 
-      const res = await agy({
-        cwd,
+      const res = await callAgy({
+        stageLabel: 'audit_1',
         prompt: PROMPTS.neoAudit1(),
-        model: config.neoModel,
         schemaName: 'audit-1-verdict',
         schemaObj: AUDIT_VERDICT_SCHEMA,
-        timeoutMs: config.stepTimeoutMs,
-        logger,
       });
 
       const out = res.structuredOutput || {};
@@ -731,14 +820,11 @@ export async function runPipeline({
           maxChars: config.maxDiffChars,
         });
 
-        const res = await agy({
-          cwd,
+        const res = await callAgy({
+          stageLabel: 'audit_2',
           prompt: PROMPTS.neoAudit2(),
-          model: config.neoModel,
           schemaName: 'audit-2-verdict',
           schemaObj: AUDIT_VERDICT_SCHEMA,
-          timeoutMs: config.stepTimeoutMs,
-          logger,
         });
 
         const out = res.structuredOutput || {};
@@ -834,15 +920,12 @@ export async function runPipeline({
     if (config.report !== false && !isDone('report')) {
       setProgress('report', '[收尾] DeepSeek 提炼开发报告 (.ai/report.md)');
       try {
-        const res = await opencode({
-          cwd,
+        const res = await callOpencode({
+          stageLabel: 'report',
           prompt: PROMPTS.coderGenerateReport(),
-          model: config.coderModel,
-          sessionId: null,
-          standalone: config.standalone,
+          initialSessionId: null,
           title: 'DeepFlow report',
-          timeoutMs: Math.min(config.stepTimeoutMs, 5 * 60 * 1000),
-          logger,
+          timeoutMs: Math.min(config.stepTimeoutMs, 10 * 60 * 1000),
         });
         if (!fs.existsSync(reportPath)) {
           const fallback = (res.text || '').trim() || fs.readFileSync(summaryPath, 'utf8');

@@ -196,6 +196,20 @@ export const PROMPTS = {
     ].join(' ');
   },
 
+  coderContinueAfterInterrupt({ stageLabel, reason, freshSession }) {
+    if (freshSession) {
+      return [
+        `The previous coding session stalled during \`${stageLabel}\` (${reason}) and was replaced by a FRESH session.`,
+        'Read `.ai/plan.md` and inspect current workspace changes (`git status` / `git diff`) to see what has already been implemented.',
+        'Keep valid existing edits—do NOT redo completed work—and finish the remaining items cleanly.',
+      ].join(' ');
+    }
+    return [
+      `The previous turn was interrupted during \`${stageLabel}\` (${reason}) before finishing.`,
+      'Inspect current workspace progress (`git status`), do NOT redo already completed edits, and finish the remaining items cleanly.',
+    ].join(' ');
+  },
+
   coderSelfReviewFresh() {
     return [
       'You are starting a FRESH independent code self-review session.',

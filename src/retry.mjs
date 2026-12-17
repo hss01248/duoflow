@@ -1,0 +1,175 @@
+import { spawnSync } from 'node:child_process';
+
+const NON_RETRYABLE_PATTERNS = [
+  /\b(401|403)\b/i,
+  /unauthori[sz]ed|forbidden|invalid[\s_-]*api[\s_-]*key|authentication failed|not logged in/i,
+  /quota[\s_-]*exceeded|insufficient[\s_-]*(balance|credits|quota)|billing|payment[\s_-]*required/i,
+  /\b(ENOENT|EACCES|EPERM)\b/i,
+  /unknown (option|flag)|invalid --|invalid model|model .* not found|is not recognized as/i,
+  /missing \.ai\/|not a git repository|invalid \.ai\/flow\.json/i,
+  /\bSIGINT\b|aborted by user/i,
+];
+
+const TRANSIENT_NETWORK_PATTERNS = [
+  /\b(429|500|502|503|504)\b/i,
+  /rate[\s_-]*limit|too many requests|overloaded|temporarily unavailable|service unavailable/i,
+  /bad gateway|gateway timeout/i,
+  /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE)\b/i,
+  /socket hang up|fetch failed|network error|connection (reset|closed|refused|timed out)/i,
+  /stream.*(closed|aborted|interrupted|terminated)|unexpected end of json/i,
+];
+
+export function createTypedError(message, { kind = null, retryable = undefined, sessionId = null } = {}) {
+  const err = new Error(message);
+  if (kind) err.errorKind = kind;
+  if (typeof retryable === 'boolean') err.retryable = retryable;
+  if (sessionId) err.sessionId = sessionId;
+  return err;
+}
+
+export function classifyError(err) {
+  const message = String(err?.message || err || '');
+
+  if (err?.circuitBroken || err?.retryable === false) {
+    return {
+      retryable: false,
+      category: 'non_retryable',
+      reason: message.slice(0, 200),
+    };
+  }
+
+  // Non-retryable patterns always take precedence over broad transient heuristics
+  for (const re of NON_RETRYABLE_PATTERNS) {
+    if (re.test(message)) {
+      return {
+        retryable: false,
+        category: 'non_retryable',
+        reason: message.slice(0, 200),
+      };
+    }
+  }
+
+  if (err?.errorKind === 'timeout_idle') {
+    return {
+      retryable: true,
+      category: 'timeout_idle',
+      reason: message.slice(0, 200),
+    };
+  }
+
+  if (err?.errorKind === 'timeout_hard') {
+    return {
+      retryable: true,
+      category: 'timeout_hard',
+      reason: message.slice(0, 200),
+    };
+  }
+
+  if (err?.errorKind === 'parse_error') {
+    return {
+      retryable: true,
+      category: 'parse_error',
+      reason: message.slice(0, 200),
+    };
+  }
+
+  for (const re of TRANSIENT_NETWORK_PATTERNS) {
+    if (re.test(message)) {
+      return {
+        retryable: true,
+        category: 'transient_network',
+        reason: message.slice(0, 200),
+      };
+    }
+  }
+
+  if (err?.retryable === true) {
+    return {
+      retryable: true,
+      category: 'transient_unknown',
+      reason: message.slice(0, 200),
+    };
+  }
+
+  // Default to fail-fast on unrecognized errors so deterministic bugs don't burn retries
+  return {
+    retryable: false,
+    category: 'non_retryable',
+    reason: message.slice(0, 200),
+  };
+}
+
+export function computeBackoffMs(category, attemptIndex, baseBackoffMs = 5000) {
+  if (baseBackoffMs <= 0) return 0;
+  if (category === 'timeout_hard' || category === 'timeout_idle' || category === 'parse_error') {
+    return Math.min(baseBackoffMs, 2000);
+  }
+  // Exponential backoff for network/rate-limit: 5s -> 15s -> 45s (capped at 60s)
+  return Math.min(baseBackoffMs * Math.pow(3, attemptIndex), 60_000);
+}
+
+export function killProcessTree(child) {
+  if (!child || !child.pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5000,
+      });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
+function defaultSleep(ms) {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withSmartRetry({
+  fn,
+  maxRetries = 2,
+  baseBackoffMs = 5000,
+  sleepFn = defaultSleep,
+  onRetry = null,
+}) {
+  let lastError = null;
+  let lastClassification = null;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      return await fn({ attempt, lastError, lastClassification });
+    } catch (err) {
+      const info = classifyError(err);
+      err.classification = info;
+      lastError = err;
+      lastClassification = info;
+
+      if (!info.retryable || attempt >= maxRetries) {
+        throw err;
+      }
+
+      const delayMs = computeBackoffMs(info.category, attempt, baseBackoffMs);
+      if (onRetry) {
+        await onRetry({
+          nextAttempt: attempt + 1,
+          maxRetries,
+          info,
+          delayMs,
+          err,
+        });
+      }
+      await sleepFn(delayMs);
+    }
+  }
+
+  throw lastError;
+}

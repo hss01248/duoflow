@@ -26,6 +26,9 @@ function parseArgs(argv) {
     rounds: undefined,
     verifyRetries: undefined,
     maxReplans: undefined,
+    maxTransientRetries: undefined,
+    stepTimeoutMs: undefined,
+    idleTimeoutMs: undefined,
     keepWip: undefined,
     forceAudit2: undefined,
     noStandalone: false,
@@ -60,6 +63,9 @@ function parseArgs(argv) {
     else if (arg === '--rounds' && argv[i + 1]) opts.rounds = Number(argv[++i]);
     else if (arg === '--verify-retries' && argv[i + 1]) opts.verifyRetries = Number(argv[++i]);
     else if (arg === '--max-replans' && argv[i + 1]) opts.maxReplans = Number(argv[++i]);
+    else if (arg === '--max-retries' && argv[i + 1]) opts.maxTransientRetries = Number(argv[++i]);
+    else if (arg === '--step-timeout' && argv[i + 1]) opts.stepTimeoutMs = Number(argv[++i]) * 1000;
+    else if (arg === '--idle-timeout' && argv[i + 1]) opts.idleTimeoutMs = Number(argv[++i]) * 1000;
     else if (arg === '--report-dir' && argv[i + 1]) opts.reportDir = argv[++i];
     else if (arg === '--slug' && argv[i + 1]) opts.slug = argv[++i];
     else if (arg === '--title' && argv[i + 1]) opts.title = argv[++i];
@@ -97,6 +103,9 @@ OPTIONS
   --verify-retries <n>            Max auto-fix retries when verify fails (default: 2)
   --max-replans <n>               Max bounded Neo replans on blockers/verify exhaustion (default: 1)
   --no-replan                     Disable Neo bounded replan (circuit break immediately)
+  --max-retries <n>               Max automatic retries on retryable transient/timeout errors (default: 2)
+  --step-timeout <seconds>        Hard max duration per model step in seconds (default: 2700)
+  --idle-timeout <seconds>        Stall timeout with zero output in seconds (default: 300)
   --keep-wip                      Keep temporary deepflow-wip commits instead of soft-resetting
   --force-audit-2                 Always run Neo Audit 2 even when Audit 1 returns APPROVE
   --report-dir <dir>              Formal docs dir for distilled report (default: docs/dev-reports)
@@ -180,6 +189,9 @@ async function main() {
     maxRefineRounds: opts.rounds,
     maxVerifyRetries: opts.verifyRetries,
     maxReplans: opts.maxReplans,
+    maxTransientRetries: opts.maxTransientRetries,
+    stepTimeoutMs: opts.stepTimeoutMs,
+    idleTimeoutMs: opts.idleTimeoutMs,
     verify: opts.verify,
     noVerify: opts.noVerify,
     keepWip: opts.keepWip,

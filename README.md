@@ -240,6 +240,9 @@ deepflow --init-plan
 | `--verify "<cmd>"` / `--no-verify` | 自动解析 | 显式指定或关闭校验熔断命令 |
 | `--verify-retries <n>` | `2` | 校验失败时同会话自动修复次数 |
 | `--max-replans <n>` / `--no-replan` | `1` | 遇阻回弹 Neo 受控动态重规划最大次数 |
+| `--max-retries <n>` | `2` | 可重试瞬态/超时异常最大自动重试次数（认证/额度/参数错立即 Fail-Fast） |
+| `--step-timeout <seconds>` | `2700` | 单步宽松总超时上限（45 分钟，避免大任务正常干活被误杀） |
+| `--idle-timeout <seconds>` | `300` | 静默卡死超时（连续 5 分钟无任何输出即触发判定与重试） |
 | `--report-dir <dir>` / `--no-report-dir` | `docs/dev-reports` | 正式开发报告输出目录（支持相对路径或绝对路径如 Obsidian 目录） |
 | `--slug <name>` | 自动推导 | 自定义归档目录与正式报告文件名短名 |
 | `--no-report` / `--no-archive` | 均开启 | 跳过精炼报告生成或跳过 `.ai/archive/` 归档 |
@@ -275,3 +278,4 @@ work-flow-coding/
 - **无 BOM JSON Schema**：`agy --json-schema` 严格拒绝 UTF-8 BOM，Harness 统一用 Node.js 无 BOM UTF-8 写入 `.ai/schemas/*.json`。
 - **绕过 `opencode.ps1` 管道挂起**：Windows 下直接解析并 `spawn` 原生 `opencode.exe` 且关闭 `stdin`（`stdio: ['ignore', 'pipe', 'pipe']`），彻底避免 PowerShell shim 的 stdin 死等与引号转义问题。
 - **隔离 `.ai/` 避免 `git add` 冲突**：自动写入仓库 `.git/info/exclude`，打 WIP checkpoint 时显式排除 `.ai/`，收尾默认 `git reset --soft`，且在 `ROLLBACK_AND_REPLAN` 时使用 `git clean -fd -e .ai`（绝不传 `-x`），确保 `.ai/` 过程文件与归档永不误删。
+- **双超时 + 进程树清理 + 会话续接**：用 `idleTimeoutMs`（默认 5m）抓真卡死、用 `stepTimeoutMs`（默认 45m）防误杀大任务；超时时在 Windows 用 `taskkill /pid <pid> /T /F` 彻底清子进程树；首条 NDJSON 即落盘 `sessionID`，瞬态中断或超时后最多自动重试 2 次并优先续聊原会话（连续静默卡死第 2 次切换全新会话脱困），认证/额度/参数类不可重试错误立刻 Fail-Fast。

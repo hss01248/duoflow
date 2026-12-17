@@ -21,6 +21,7 @@ import {
   publishFormalReport,
   sanitizeSlug,
 } from '../src/archive.mjs';
+import { classifyError, createTypedError } from '../src/retry.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
 
 function makeTempGitRepo() {
@@ -503,7 +504,7 @@ test('pipeline: reportDir publishes formal report and non-fatal report error fal
         if (opts.title.startsWith('DeepFlow refine-ask')) {
           return { sessionId: 's1', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
         }
-        if (opts.title === 'DeepFlow report') {
+        if (opts.title.startsWith('DeepFlow report')) {
           throw new Error('simulated transient network error during report');
         }
         fs.appendFileSync(path.join(dir, 'app.js'), `// ${opts.title}\n`, 'utf8');
@@ -524,7 +525,11 @@ test('pipeline: reportDir publishes formal report and non-fatal report error fal
       }),
     };
 
-    const config = resolveConfig(dir, { reportDir: 'docs/dev-reports', slug: 'image-note' });
+    const config = resolveConfig(dir, {
+      reportDir: 'docs/dev-reports',
+      slug: 'image-note',
+      retryBackoffMs: 0,
+    });
     const { state, formalReportPath, archiveDir } = await runPipeline({
       cwd: dir,
       config,
@@ -776,6 +781,219 @@ test('pipeline: Neo ABORT_TO_HUMAN immediately stops with root cause and unread 
     assert.equal(failedState.status, 'circuit_broken');
     assert.equal(failedState.replanCount, 1);
     assert.equal(failedState.replans[0].decision, 'ABORT_TO_HUMAN');
+    assert.equal(orca.calls.at(-1).unread, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('classifyError distinguishes fail-fast errors from retryable transient and timeout errors', () => {
+  // Non-retryable (fail-fast)
+  assert.equal(classifyError(new Error('HTTP 401 Unauthorized: invalid api key')).retryable, false);
+  assert.equal(classifyError(new Error('403 Forbidden: quota exceeded')).retryable, false);
+  assert.equal(classifyError(new Error('spawn opencode.exe ENOENT')).retryable, false);
+  assert.equal(classifyError(new Error('invalid --model foo')).retryable, false);
+  assert.equal(classifyError(new Error('some unexpected logic error')).retryable, false);
+
+  // Retryable
+  const net = classifyError(new Error('HTTP 503 Service Unavailable: overloaded'));
+  assert.equal(net.retryable, true);
+  assert.equal(net.category, 'transient_network');
+
+  const rate = classifyError(new Error('429 Too Many Requests (rate limit)'));
+  assert.equal(rate.retryable, true);
+  assert.equal(rate.category, 'transient_network');
+
+  const hard = classifyError(createTypedError('hard timeout', { kind: 'timeout_hard', retryable: true }));
+  assert.equal(hard.retryable, true);
+  assert.equal(hard.category, 'timeout_hard');
+
+  const idle = classifyError(createTypedError('idle timeout', { kind: 'timeout_idle', retryable: true }));
+  assert.equal(idle.retryable, true);
+  assert.equal(idle.category, 'timeout_idle');
+});
+
+test('pipeline: hard timeout resumes same opencode session instead of aborting or redoing work', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\nLarge multi-file feature\n## Verify Commands\n```sh\nnone\n```\n## Locked Plan\n1. Implement all gallery note changes cleanly.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let implCalls = 0;
+    let secondCallSessionId = null;
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      sleep: async () => {},
+      verify: async () => ({ ok: true, skipped: true, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DeepFlow implement')) {
+          implCalls += 1;
+          if (implCalls === 1) {
+            if (opts.onSessionId) opts.onSessionId('ses_big_gallery');
+            fs.appendFileSync(path.join(dir, 'app.js'), '// partial work\n', 'utf8');
+            throw createTypedError('opencode reached max step timeout after 2700s', {
+              kind: 'timeout_hard',
+              retryable: true,
+              sessionId: 'ses_big_gallery',
+            });
+          }
+          secondCallSessionId = opts.sessionId;
+          fs.appendFileSync(path.join(dir, 'app.js'), '// finished remaining work\n', 'utf8');
+          return { sessionId: 'ses_big_gallery', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        return { sessionId: 's_other', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async () => ({
+        text: 'ok',
+        structuredOutput: {
+          verdict: 'APPROVE',
+          blocking_count: 0,
+          action_items_count: 0,
+          summary: 'ok',
+          key_issues: [],
+        },
+        conversationId: 'c1',
+        durationSec: 1,
+        usage: { total_tokens: 10 },
+      }),
+    };
+
+    const config = resolveConfig(dir, { maxTransientRetries: 2, retryBackoffMs: 0 });
+    const { state } = await runPipeline({ cwd: dir, config, mode: 'from-plan', deps });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(implCalls, 2);
+    assert.equal(secondCallSessionId, 'ses_big_gallery', 'hard timeout retry MUST resume the captured session');
+    assert.equal(state.sessions.coderImpl, 'ses_big_gallery');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: repeated idle stall retries same session first, then switches to fresh session on 2nd retry', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\nRecover from idle stall\n## Verify Commands\n```sh\nnone\n```\n## Locked Plan\n1. Update app.js safely with tests.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    const seenSessions = [];
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      sleep: async () => {},
+      verify: async () => ({ ok: true, skipped: true, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DeepFlow implement')) {
+          seenSessions.push(opts.sessionId);
+          if (seenSessions.length === 1) {
+            if (opts.onSessionId) opts.onSessionId('ses_stalled');
+            throw createTypedError('opencode stalled with no output for 300s', {
+              kind: 'timeout_idle',
+              retryable: true,
+              sessionId: 'ses_stalled',
+            });
+          }
+          if (seenSessions.length === 2) {
+            throw createTypedError('opencode stalled with no output for 300s', {
+              kind: 'timeout_idle',
+              retryable: true,
+              sessionId: 'ses_stalled',
+            });
+          }
+          fs.appendFileSync(path.join(dir, 'app.js'), '// recovered in fresh session\n', 'utf8');
+          return { sessionId: 'ses_fresh_ok', text: 'done', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        return { sessionId: 's_other', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async () => ({
+        text: 'ok',
+        structuredOutput: {
+          verdict: 'APPROVE',
+          blocking_count: 0,
+          action_items_count: 0,
+          summary: 'ok',
+          key_issues: [],
+        },
+        conversationId: 'c1',
+        durationSec: 1,
+        usage: { total_tokens: 10 },
+      }),
+    };
+
+    const config = resolveConfig(dir, { maxTransientRetries: 2, retryBackoffMs: 0 });
+    const { state } = await runPipeline({ cwd: dir, config, mode: 'from-plan', deps });
+
+    assert.equal(state.status, 'completed');
+    assert.deepEqual(seenSessions, [null, 'ses_stalled', null]);
+    assert.equal(state.sessions.coderImpl, 'ses_fresh_ok');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: non-retryable auth/quota error fails fast with zero retries', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      '# Plan\n## Goal\nAuth fail fast\n## Verify Commands\n```sh\nnone\n```\n## Locked Plan\n1. Update app.js cleanly.\n',
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    let implCalls = 0;
+
+    const deps = {
+      git,
+      orca,
+      logger,
+      sleep: async () => {},
+      verify: async () => ({ ok: true, skipped: true, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DeepFlow refine-ask')) {
+          return { sessionId: 's_ref', text: 'NO_QUESTIONS', durationSec: 1, usage: { total_tokens: 10 } };
+        }
+        if (opts.title.startsWith('DeepFlow implement')) {
+          implCalls += 1;
+          throw new Error('opencode exited with code 1: 401 Unauthorized - invalid api key');
+        }
+        return { sessionId: 's_other', text: 'ok', durationSec: 1, usage: { total_tokens: 10 } };
+      },
+      agy: async () => ({ text: 'ok', structuredOutput: null, conversationId: 'c1', durationSec: 1, usage: { total_tokens: 10 } }),
+    };
+
+    const config = resolveConfig(dir, { maxTransientRetries: 2, retryBackoffMs: 0 });
+    await assert.rejects(() => runPipeline({ cwd: dir, config, mode: 'from-plan', deps }), /401 Unauthorized/);
+
+    assert.equal(implCalls, 1, 'non-retryable error MUST NOT retry');
     assert.equal(orca.calls.at(-1).unread, true);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
