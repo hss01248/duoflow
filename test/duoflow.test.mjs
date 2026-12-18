@@ -25,6 +25,19 @@ import {
 import { classifyError, createTypedError } from '../src/retry.mjs';
 import { stripStatusPrefix } from '../src/runners/orca.mjs';
 import { detectBlockerEscalation, detectNoQuestions, runPipeline } from '../src/pipeline.mjs';
+import {
+  STATS_APPENDIX_MARKER,
+  appendCall,
+  collectArchiveStats,
+  computeRunStats,
+  displayWidth,
+  formatDuration,
+  formatTokens,
+  padDisplay,
+  renderHistoricalStats,
+  renderStatsMarkdown,
+  renderStatsTables,
+} from '../src/stats.mjs';
 
 function makeTempGitRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-test-'));
@@ -1176,4 +1189,313 @@ test('createActivityReporter collapses consecutive same-file edits and readonly 
 
   reporter.flush({ includeSummary: true });
   assert.match(lines.at(-1), /summary: 2 files \(3 edits, 1 writes\)/);
+});
+
+test('stats: CJK display-width alignment, compact formatting, and step/model aggregation', () => {
+  assert.equal(displayWidth('步骤'), 4);
+  assert.equal(displayWidth('deepseek-v4.1-flash'), 19);
+  assert.equal(padDisplay('步骤', 8), '步骤    ');
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(18), '18s');
+  assert.equal(formatDuration(446.482), '7m26s');
+  assert.equal(formatDuration(3721), '1h02m');
+  assert.equal(formatTokens(796), '796');
+  assert.equal(formatTokens(79189), '79.2k');
+  assert.equal(formatTokens(1172855), '1.17M');
+
+  const state = {
+    status: 'completed',
+    startedAt: '2026-12-17T09:00:00.000Z',
+    finishedAt: '2026-12-17T09:30:00.000Z',
+    config: { neoModel: 'gemini-4-neon-high', coderModel: 'opencode-go/deepseek-v4.1-flash' },
+    calls: [
+      {
+        step: 'refine_1_coder',
+        stage: 'refine_1_coder',
+        runner: 'opencode',
+        model: 'opencode-go/deepseek-v4.1-flash',
+        kind: 'model',
+        durationSec: 120,
+        usage: { input_tokens: 1000, output_tokens: 200, thinking_tokens: 50, cache_read_tokens: 5000 },
+      },
+      {
+        step: 'audit_1',
+        stage: 'audit_1',
+        runner: 'agy',
+        model: 'gemini-4-neon-high',
+        kind: 'model',
+        durationSec: 300,
+        usage: { input_tokens: 2000, output_tokens: 400, thinking_tokens: 100, cache_read_tokens: 9000 },
+      },
+      {
+        step: 'implement',
+        stage: 'implement_verify',
+        runner: 'verify',
+        model: 'local-verify',
+        kind: 'verify',
+        durationSec: 30,
+        usage: null,
+      },
+    ],
+  };
+
+  const stats = computeRunStats(state);
+  assert.equal(stats.totals.callCount, 3);
+  assert.equal(stats.totals.durationSec, 450);
+  assert.equal(stats.verify.durationSec, 30);
+  assert.equal(stats.modelRows[0].shortModel, 'gemini-4-neon-high');
+  assert.equal(stats.modelRows.at(-1).isVerify, true);
+  assert.equal(stats.wallTimeSec, 1800);
+
+  const block = renderStatsTables(stats, { title: '测试统计' });
+  const tables = block.split('\n\n');
+  assert.equal(tables.length, 2);
+  for (const table of tables) {
+    const widths = new Set(table.split('\n').map((line) => displayWidth(line)));
+    assert.equal(widths.size, 1, 'all box-table lines must share identical display width even with CJK text');
+  }
+  assert.match(block, /本地校验/);
+  assert.match(block, /gemini-4-neon-high/);
+
+  const md = renderStatsMarkdown(stats);
+  assert.match(md, /\| 模型 \| 调用 \| 耗时 \| 占比 \|/);
+  assert.match(md, /端到端耗时/);
+});
+
+test('stats: legacy state without calls[] migrates cleanly and never double-counts', () => {
+  const state = {
+    config: { neoModel: 'gemini-4-neon-high', coderModel: 'opencode-go/deepseek-v4.1-flash' },
+    steps: {
+      refine_1_coder: {
+        runner: 'opencode',
+        durationSec: 10,
+        usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 50, total_tokens: 125 },
+      },
+      audit_1: {
+        runner: 'agy',
+        durationSec: 20,
+        usage: { total_tokens: 300 },
+      },
+      fix_1: { skipped: true },
+    },
+  };
+
+  const stats = computeRunStats(state);
+  assert.equal(stats.calls.length, 2);
+  assert.equal(stats.totals.usage.input_tokens, 400, 'minimal total_tokens-only legacy usage maps to fresh input');
+
+  appendCall(state, {
+    step: 'report',
+    stage: 'report',
+    runner: 'opencode',
+    model: 'opencode-go/deepseek-v4.1-flash',
+    durationSec: 5,
+    usage: { input_tokens: 10, output_tokens: 2 },
+  });
+  appendCall(state, {
+    step: 'report',
+    stage: 'report',
+    runner: 'opencode',
+    model: 'opencode-go/deepseek-v4.1-flash',
+    durationSec: 5,
+    usage: { input_tokens: 10, output_tokens: 2 },
+  });
+  assert.equal(state.calls.length, 4);
+  const after = computeRunStats(state);
+  assert.equal(after.totals.callCount, 4);
+  assert.equal(after.modelRows.find((r) => r.shortModel === 'deepseek-v4.1-flash').callCount, 3);
+});
+
+test('stats: collectArchiveStats aggregates per-model totals across archived runs', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'duoflow-archivestats-'));
+  try {
+    const writeState = (name, state) => {
+      const archiveDir = path.join(dir, '.ai', 'archive', name);
+      fs.mkdirSync(archiveDir, { recursive: true });
+      fs.writeFileSync(path.join(archiveDir, 'state.json'), JSON.stringify(state), 'utf8');
+    };
+    writeState('20261217-1000-alpha', {
+      status: 'completed',
+      startedAt: '2026-12-17T02:00:00.000Z',
+      finishedAt: '2026-12-17T02:10:00.000Z',
+      config: { neoModel: 'gemini-4-neon-high', coderModel: 'opencode-go/deepseek-v4.1-flash' },
+      calls: [
+        {
+          step: 'implement',
+          stage: 'implement',
+          runner: 'opencode',
+          model: 'opencode-go/deepseek-v4.1-flash',
+          kind: 'model',
+          durationSec: 600,
+          usage: { input_tokens: 1000, output_tokens: 100, thinking_tokens: 20, cache_read_tokens: 500 },
+        },
+        {
+          step: 'audit_1',
+          stage: 'audit_1',
+          runner: 'agy',
+          model: 'gemini-4-neon-high',
+          kind: 'model',
+          durationSec: 300,
+          usage: { input_tokens: 500, output_tokens: 50, thinking_tokens: 10, cache_read_tokens: 200 },
+        },
+      ],
+    });
+    writeState('20261217-1100-beta', {
+      status: 'completed',
+      startedAt: '2026-12-17T03:00:00.000Z',
+      finishedAt: '2026-12-17T03:20:00.000Z',
+      config: { neoModel: 'gemini-4-neon-high', coderModel: 'opencode-go/deepseek-v4.1-flash' },
+      steps: {
+        implement: {
+          runner: 'opencode',
+          durationSec: 120,
+          usage: { input_tokens: 400, output_tokens: 40, thinking_tokens: 5, cache_read_tokens: 100 },
+        },
+        audit_1: { runner: 'agy', durationSec: 60, usage: { total_tokens: 200 } },
+      },
+    });
+    fs.mkdirSync(path.join(dir, '.ai', 'archive', 'broken-dir'), { recursive: true });
+
+    const hist = collectArchiveStats(dir);
+    assert.equal(hist.runs.length, 2);
+    assert.equal(hist.totals.callCount, 4);
+    assert.equal(hist.totals.durationSec, 1080);
+    const deepseek = hist.modelRows.find((r) => r.shortModel === 'deepseek-v4.1-flash');
+    assert.equal(deepseek.callCount, 2);
+    assert.equal(deepseek.durationSec, 720);
+    assert.equal(deepseek.usage.input_tokens, 1400);
+    const neon = hist.modelRows.find((r) => r.shortModel === 'gemini-4-neon-high');
+    assert.equal(neon.callCount, 2);
+    assert.equal(neon.usage.input_tokens, 700);
+    const rendered = renderHistoricalStats(hist);
+    assert.match(rendered, /2 Archived Runs/);
+    assert.match(rendered, /20261217-1000-alpha/);
+    assert.equal(collectArchiveStats(path.join(dir, 'missing')).runs.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pipeline: records per-call ledger, summary tables, and deterministic formal report appendix', async () => {
+  const dir = makeTempGitRepo();
+  try {
+    fs.mkdirSync(path.join(dir, '.ai'), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, '.ai', 'plan.md'),
+      [
+        '# Plan',
+        '## Goal',
+        'Stats demo',
+        '## Verify Commands',
+        '```sh',
+        'node -e "process.exit(0)"',
+        '```',
+        '## Open Questions (Q&A)',
+        '',
+        '## Locked Plan',
+        '1. Update app.js cleanly with stats.',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const git = createGitGuard();
+    const orca = makeFakeOrca();
+    const logger = createLogger(dir, { silent: true });
+    const deps = {
+      git,
+      orca,
+      logger,
+      verify: async () => ({ ok: true, skipped: false, results: [] }),
+      opencode: async (opts) => {
+        if (opts.title.startsWith('DuoFlow refine-ask')) {
+          return {
+            sessionId: 's_ref',
+            text: 'NO_QUESTIONS',
+            durationSec: 12,
+            usage: { input_tokens: 100, output_tokens: 20, thinking_tokens: 5, cache_read_tokens: 300 },
+          };
+        }
+        if (opts.title === 'DuoFlow implement') {
+          fs.appendFileSync(path.join(dir, 'app.js'), 'export const mul = (a, b) => a * b;\n', 'utf8');
+          return {
+            sessionId: 's_impl',
+            text: 'done',
+            durationSec: 123,
+            usage: { input_tokens: 1000, output_tokens: 200, thinking_tokens: 50, cache_read_tokens: 4000 },
+          };
+        }
+        if (opts.title.startsWith('DuoFlow self-review')) {
+          return {
+            sessionId: 's_self',
+            text: 'clean',
+            durationSec: 45,
+            usage: { input_tokens: 300, output_tokens: 60, thinking_tokens: 10, cache_read_tokens: 900 },
+          };
+        }
+        if (opts.title === 'DuoFlow report') {
+          fs.writeFileSync(
+            path.join(dir, '.ai', 'report.md'),
+            '# 开发报告\n\n## 摘要\n完成统计功能。\n',
+            'utf8',
+          );
+          return {
+            sessionId: 's_report',
+            text: 'written',
+            durationSec: 8,
+            usage: { input_tokens: 120, output_tokens: 30, thinking_tokens: 2, cache_read_tokens: 200 },
+          };
+        }
+        throw new Error(`Unexpected opencode call: ${opts.title}`);
+      },
+      agy: async () => {
+        fs.writeFileSync(path.join(dir, '.ai', 'review-1.md'), '# Audit 1\nLGTM\n', 'utf8');
+        return {
+          text: 'ok',
+          structuredOutput: {
+            verdict: 'APPROVE',
+            blocking_count: 0,
+            action_items_count: 0,
+            summary: 'clean',
+            key_issues: [],
+          },
+          conversationId: 'c_a1',
+          durationSec: 66,
+          usage: { input_tokens: 500, output_tokens: 100, thinking_tokens: 30, cache_read_tokens: 1500 },
+        };
+      },
+    };
+
+    const { state, summaryPath, formalReportPath } = await runPipeline({
+      cwd: dir,
+      config: resolveConfig(dir, { slug: 'stats-demo' }),
+      mode: 'from-plan',
+      deps,
+    });
+
+    assert.equal(state.status, 'completed');
+    assert.equal(state.calls.filter((c) => c.kind === 'model').length, 5);
+    assert.equal(state.calls.filter((c) => c.kind === 'verify').length, 2);
+    const stats = computeRunStats(state);
+    const deepseek = stats.modelRows.find((r) => r.shortModel === 'deepseek-v4.1-flash');
+    const neon = stats.modelRows.find((r) => r.shortModel === 'gemini-4-neon-high');
+    assert.equal(deepseek.callCount, 4);
+    assert.equal(deepseek.durationSec, 12 + 123 + 45 + 8);
+    assert.equal(deepseek.usage.input_tokens, 100 + 1000 + 300 + 120);
+    assert.equal(neon.callCount, 1);
+    assert.equal(neon.durationSec, 66);
+
+    const summary = fs.readFileSync(summaryPath, 'utf8');
+    assert.match(summary, /## 执行耗时与 Token 统计/);
+    assert.match(summary, /\| 模型 \| 调用 \| 耗时 \| 占比 \|/);
+    assert.match(summary, /deepseek-v4\.1-flash/);
+
+    const formal = fs.readFileSync(path.join(dir, formalReportPath), 'utf8');
+    assert.ok(formal.includes(STATS_APPENDIX_MARKER));
+    assert.match(formal, /## 附录：执行耗时与 Token 统计（分模型）/);
+    assert.match(formal, /1,520/);
+    const archivedReport = fs.readFileSync(path.join(dir, state.archiveDir, 'report.md'), 'utf8');
+    assert.ok(archivedReport.includes(STATS_APPENDIX_MARKER));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -9,6 +9,12 @@ import { runAgyInteractive, runAgyPrint } from '../src/runners/agy.mjs';
 import { runOpencode } from '../src/runners/opencode.mjs';
 import { createGitGuard } from '../src/git-guard.mjs';
 import { runPipeline } from '../src/pipeline.mjs';
+import {
+  collectArchiveStats,
+  computeRunStats,
+  renderHistoricalStats,
+  renderStatsTables,
+} from '../src/stats.mjs';
 
 function parseArgs(argv) {
   const opts = {
@@ -18,6 +24,7 @@ function parseArgs(argv) {
     spawn: false,
     initPlan: false,
     status: false,
+    stats: false,
     task: '',
     verify: undefined,
     noVerify: undefined,
@@ -49,6 +56,7 @@ function parseArgs(argv) {
     else if (arg === '--spawn') opts.spawn = true;
     else if (arg === '--init-plan') opts.initPlan = true;
     else if (arg === '--status') opts.status = true;
+    else if (arg === '--stats') opts.stats = true;
     else if (arg === '--no-verify') opts.noVerify = true;
     else if (arg === '--keep-wip') opts.keepWip = true;
     else if (arg === '--force-audit-2') opts.forceAudit2 = true;
@@ -94,7 +102,8 @@ USAGE
   duoflow --resume               Resume from last .ai/state.json checkpoint
   duoflow --from-plan --spawn    Launch in a new managed Orca terminal tab in the active worktree
   duoflow --init-plan            Scaffold a standard .ai/plan.md state-machine template
-  duoflow --status               Show current .ai/state.json progress
+  duoflow --status               Show current .ai/state.json progress and live step/token stats
+  duoflow --stats                Aggregate per-model duration & token stats across .ai/archive/*/state.json
 
 OPTIONS
   --neo-model <id>                Planner/Auditor model (default: gemini-4-neon-high)
@@ -162,6 +171,16 @@ async function main() {
     return;
   }
 
+  if (opts.stats) {
+    const historical = collectArchiveStats(cwd);
+    if (historical.runs.length === 0) {
+      console.log('No archived DuoFlow runs found under .ai/archive/.');
+      return;
+    }
+    console.log(renderHistoricalStats(historical));
+    return;
+  }
+
   if (opts.status) {
     const state = loadState(cwd);
     if (!state) {
@@ -183,6 +202,11 @@ async function main() {
         2,
       ),
     );
+    const stats = computeRunStats(state);
+    if (stats.calls.length > 0) {
+      console.log('');
+      console.log(renderStatsTables(stats, { title: 'DuoFlow 当前进度统计' }));
+    }
     return;
   }
 

@@ -90,6 +90,7 @@ export function createInitialState(
       coderFix2: null,
     },
     steps: {},
+    calls: [],
     error: null,
   };
 }
@@ -172,6 +173,17 @@ export function createLogger(cwd, { silent = false } = {}) {
         fs.appendFileSync(logFile, chunk, 'utf8');
       } catch {
         // ignore
+      }
+    },
+    block: (text) => {
+      const rendered = String(text ?? '').replace(/\r?\n$/, '');
+      try {
+        fs.appendFileSync(logFile, `${rendered}\n`, 'utf8');
+      } catch {
+        // ignore
+      }
+      if (!silent) {
+        process.stdout.write(`${rendered}\n`);
       }
     },
   };

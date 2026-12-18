@@ -23,6 +23,15 @@ import {
 } from './archive.mjs';
 import { withSmartRetry } from './retry.mjs';
 import { stripStatusPrefix } from './runners/orca.mjs';
+import {
+  STATS_APPENDIX_MARKER,
+  appendCall,
+  computeRunStats,
+  formatCallSummary,
+  renderStatsAppendix,
+  renderStatsMarkdown,
+  renderStatsTables,
+} from './stats.mjs';
 
 export function hasRealLockedPlan(planText) {
   const section = extractMarkdownSection(planText, /^locked\s+plan$/i);
@@ -63,28 +72,22 @@ function formatSec(sec) {
   return `${m}m${s}s`;
 }
 
-function summarizeUsage(steps) {
+function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
+  const stats = computeRunStats(state);
   let neoTokens = 0;
   let coderTokens = 0;
-  let totalSec = 0;
-  for (const info of Object.values(steps || {})) {
-    totalSec += Number(info.durationSec || 0);
-    const tok = Number(info.usage?.total_tokens || 0);
-    if (info.runner === 'agy') neoTokens += tok;
-    if (info.runner === 'opencode') coderTokens += tok;
+  for (const call of stats.calls) {
+    if (call.runner === 'agy') neoTokens += call.usage.total_tokens;
+    if (call.runner === 'opencode') coderTokens += call.usage.total_tokens;
   }
-  return { neoTokens, coderTokens, totalSec };
-}
-
-function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
-  const { neoTokens, coderTokens, totalSec } = summarizeUsage(state.steps);
   const lines = [
     '# DuoFlow Run Summary',
     '',
     `- **Status**: \`${state.status}\``,
     `- **Started**: ${formatLocalTime(state.startedAt, { withOffset: true })}`,
     `- **Finished**: ${formatLocalTime(state.finishedAt || new Date(), { withOffset: true })}`,
-    `- **Total Active Model/Verify Time**: ${formatSec(totalSec)}`,
+    `- **Total Wall Time**: ${formatSec(stats.wallTimeSec)}`,
+    `- **Total Active Model/Verify Time**: ${formatSec(stats.totals.durationSec)}`,
     `- **Models**: Neo=\`${state.config.neoModel}\` | Coder=\`${state.config.coderModel}\``,
     `- **Token Totals**: Neo=${neoTokens.toLocaleString()} | Coder=${coderTokens.toLocaleString()}`,
     `- **Replans Triggered**: ${state.replanCount || 0}/${state.config.maxReplans ?? 1}`,
@@ -102,6 +105,10 @@ function writeSummaryFile(cwd, state, { verifyInfo, gitStat }) {
       if (info.skipped) extra.push(`skipped: ${info.reason || 'n/a'}`);
       return `- \`${name}\`${extra.length ? ` (${extra.join(', ')})` : ''}`;
     }),
+    '',
+    '## 执行耗时与 Token 统计',
+    '',
+    ...renderStatsMarkdown(stats).split('\n'),
     ...(state.replans && state.replans.length > 0
       ? [
           '',
@@ -225,8 +232,15 @@ export async function runPipeline({
     });
   };
 
+  const recordCall = (call) => {
+    const record = appendCall(state, call);
+    saveState(cwd, state);
+    return record;
+  };
+
   const callAgy = async ({
     stageLabel,
+    logicalStep = stageLabel,
     prompt,
     schemaName = null,
     schemaObj = null,
@@ -247,22 +261,57 @@ export async function runPipeline({
           workspaceStatus: 'in-progress',
         });
       },
-      fn: () =>
-        agy({
-          cwd,
-          prompt,
-          model: config.neoModel,
-          schemaName,
-          schemaObj,
-          timeoutMs,
-          idleTimeoutMs: config.idleTimeoutMs,
-          verbose: config.verbose,
-          logger,
-        }),
+      fn: async ({ attempt }) => {
+        const attemptStartedAt = Date.now();
+        try {
+          const res = await agy({
+            cwd,
+            prompt,
+            model: config.neoModel,
+            schemaName,
+            schemaObj,
+            timeoutMs,
+            idleTimeoutMs: config.idleTimeoutMs,
+            verbose: config.verbose,
+            logger,
+          });
+          const durationSec = Number.isFinite(res?.durationSec)
+            ? res.durationSec
+            : (Date.now() - attemptStartedAt) / 1000;
+          const recorded = recordCall({
+            step: logicalStep,
+            stage: stageLabel,
+            runner: 'agy',
+            model: config.neoModel,
+            kind: 'model',
+            attempt,
+            durationSec,
+            usage: res?.usage,
+            ok: true,
+          });
+          if (logger) logger.ok(formatCallSummary(recorded));
+          return res;
+        } catch (err) {
+          recordCall({
+            step: logicalStep,
+            stage: stageLabel,
+            runner: 'agy',
+            model: config.neoModel,
+            kind: 'model',
+            attempt,
+            durationSec: (Date.now() - attemptStartedAt) / 1000,
+            usage: null,
+            ok: false,
+            error: err?.message,
+          });
+          throw err;
+        }
+      },
     });
 
   const callOpencode = async ({
     stageLabel,
+    logicalStep = stageLabel,
     sessionKey = null,
     prompt,
     title,
@@ -299,7 +348,7 @@ export async function runPipeline({
           workspaceStatus: 'in-progress',
         });
       },
-      fn: ({ attempt, lastError, lastClassification }) => {
+      fn: async ({ attempt, lastError, lastClassification }) => {
         let attemptSessionId = initialSessionId;
         let attemptPrompt = prompt;
 
@@ -326,26 +375,59 @@ export async function runPipeline({
           }
         }
 
-        return opencode({
-          cwd,
-          prompt: attemptPrompt,
-          model: config.coderModel,
-          sessionId: attemptSessionId,
-          standalone: config.standalone,
-          title: attempt > 0 ? `${title} [retry #${attempt}]` : title,
-          timeoutMs,
-          idleTimeoutMs: config.idleTimeoutMs,
-          verbose: config.verbose,
-          onSessionId: (sid) => {
-            if (!sid) return;
-            capturedSessionId = sid;
-            if (sessionKey) {
-              state.sessions[sessionKey] = sid;
-              saveState(cwd, state);
-            }
-          },
-          logger,
-        });
+        const attemptStartedAt = Date.now();
+        try {
+          const res = await opencode({
+            cwd,
+            prompt: attemptPrompt,
+            model: config.coderModel,
+            sessionId: attemptSessionId,
+            standalone: config.standalone,
+            title: attempt > 0 ? `${title} [retry #${attempt}]` : title,
+            timeoutMs,
+            idleTimeoutMs: config.idleTimeoutMs,
+            verbose: config.verbose,
+            onSessionId: (sid) => {
+              if (!sid) return;
+              capturedSessionId = sid;
+              if (sessionKey) {
+                state.sessions[sessionKey] = sid;
+                saveState(cwd, state);
+              }
+            },
+            logger,
+          });
+          const durationSec = Number.isFinite(res?.durationSec)
+            ? res.durationSec
+            : (Date.now() - attemptStartedAt) / 1000;
+          const recorded = recordCall({
+            step: logicalStep,
+            stage: stageLabel,
+            runner: 'opencode',
+            model: config.coderModel,
+            kind: 'model',
+            attempt,
+            durationSec,
+            usage: res?.usage,
+            ok: true,
+          });
+          if (logger) logger.ok(formatCallSummary(recorded));
+          return res;
+        } catch (err) {
+          recordCall({
+            step: logicalStep,
+            stage: stageLabel,
+            runner: 'opencode',
+            model: config.coderModel,
+            kind: 'model',
+            attempt,
+            durationSec: (Date.now() - attemptStartedAt) / 1000,
+            usage: null,
+            ok: false,
+            error: err?.message,
+          });
+          throw err;
+        }
       },
     });
 
@@ -401,6 +483,7 @@ export async function runPipeline({
     const canRollback = Boolean(canSafeRollback && rollbackRef && git.isGitRepo(cwd));
     const neoRes = await callAgy({
       stageLabel: `replan_${replanNum}`,
+      logicalStep: stepId,
       prompt: PROMPTS.neoReplan({ stageLabel, triggerReason, canRollback }),
       schemaName: `replan-decision-${replanNum}`,
       schemaObj: REPLAN_DECISION_SCHEMA,
@@ -493,6 +576,7 @@ export async function runPipeline({
 
     const freshRes = await callOpencode({
       stageLabel: `${stageLabel}_replan_${replanNum}`,
+      logicalStep: stageLabel,
       sessionKey,
       prompt: PROMPTS.coderResumeAfterReplan({ stageLabel, decision }),
       initialSessionId: null,
@@ -547,9 +631,23 @@ export async function runPipeline({
       let escalationReason = null;
 
       for (let attempt = 0; attempt <= config.maxVerifyRetries; attempt += 1) {
+        const verifyStartedAt = Date.now();
         const res = await verify(cwd, verifyInfo.commands, {
           timeoutMs: config.verifyTimeoutMs,
           logger,
+        });
+        const verifyDurationSec = Number.isFinite(res?.durationSec)
+          ? res.durationSec
+          : (Date.now() - verifyStartedAt) / 1000;
+        recordCall({
+          step: stageLabel,
+          stage: `${stageLabel}_verify`,
+          runner: 'verify',
+          model: 'local-verify',
+          kind: 'verify',
+          durationSec: verifyDurationSec,
+          usage: null,
+          ok: Boolean(res?.ok),
         });
         if (res.ok) {
           logger.ok(`Verify passed (${verifyInfo.commands.join(' && ')})`);
@@ -576,6 +674,7 @@ export async function runPipeline({
 
         const fixRes = await callOpencode({
           stageLabel: `${stageLabel}_verify_fix_${attempt + 1}`,
+          logicalStep: stageLabel,
           sessionKey,
           prompt: PROMPTS.coderFixVerify(attempt + 1, config.maxVerifyRetries, stageLabel),
           initialSessionId: state.sessions[sessionKey] || null,
@@ -1013,6 +1112,18 @@ export async function runPipeline({
       saveState(cwd, state);
     }
 
+    state.finishedAt = new Date().toISOString();
+    if (fs.existsSync(reportPath) && !state.steps.report?.fallback) {
+      const currentReport = fs.readFileSync(reportPath, 'utf8');
+      if (!currentReport.includes(STATS_APPENDIX_MARKER)) {
+        fs.writeFileSync(
+          reportPath,
+          `${currentReport.trimEnd()}\n\n${renderStatsAppendix(computeRunStats(state))}`,
+          'utf8',
+        );
+      }
+    }
+
     const planText = fs.existsSync(planPath) ? fs.readFileSync(planPath, 'utf8') : '';
     const slug = deriveTaskSlug({
       cwd,
@@ -1067,6 +1178,12 @@ export async function runPipeline({
     });
     logger.ok(`DuoFlow completed! Summary written to ${summaryPath}`);
 
+    const finalStatsBlock = renderStatsTables(computeRunStats(state), { title: 'DuoFlow 执行统计' });
+    if (finalStatsBlock) {
+      if (typeof logger.block === 'function') logger.block(`\n${finalStatsBlock}`);
+      else logger.info(finalStatsBlock);
+    }
+
     return {
       state,
       summaryPath,
@@ -1092,6 +1209,17 @@ export async function runPipeline({
     });
     logger.err(`${label} at step "${state.currentStep}": ${err.message}`);
     logger.info('Fix the issue and run `duoflow --resume` to continue from this checkpoint.');
+    try {
+      const partialStatsBlock = renderStatsTables(computeRunStats(state), {
+        title: 'DuoFlow 执行统计（未完成）',
+      });
+      if (partialStatsBlock) {
+        if (typeof logger.block === 'function') logger.block(`\n${partialStatsBlock}`);
+        else logger.info(partialStatsBlock);
+      }
+    } catch {
+      // stats rendering must never mask the original failure
+    }
     throw err;
   }
 }

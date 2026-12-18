@@ -60,7 +60,9 @@
   - 默认执行 `git reset --soft <baseCommit>`，合并临时 `duoflow-wip` commits 留下干净工作区 diff
   - DeepSeek 提炼去噪版中文开发报告 `.ai/report.md`，并【默认落盘】到 `docs/dev-reports/YYYY-MM-DD-<slug>.md`
   - 自动将本轮全套过程文件快照归档至 `.ai/archive/YYYYMMDD-HHMM-<slug>/`（不进 Git）
-  - 生成 `.ai/summary.md`（含耗时、Token 账单、Replan 记录），将 Orca 卡片置为 `in-review` + 点亮未读红点
+  - 生成 `.ai/summary.md`（含分步骤/分模型耗时与 Token 账单、Replan 记录），并在正式报告末尾自动追加确定性统计附录
+  - 终端实时打印每条模型调用耗时与 Token，收尾打印中英文宽字符对齐的步骤明细 + 分模型汇总两张 Unicode 看板表
+  - 将 Orca 卡片置为 `in-review` + 点亮未读红点
 ```
 
 ---
@@ -193,12 +195,21 @@ duoflow --task "优化图片列表滚动时的内存抖动问题并补充单测"
 # 中途因网络中断或校验熔断停机后，从 .ai/state.json 断点原位续跑（已完成步骤自动跳过）
 duoflow --resume
 
-# 查看当前 Worktree 进度与断点状态
+# 查看当前 Worktree 进度、断点状态与当前步骤/分模型 Token 统计
 duoflow --status
+
+# 汇总当前仓库 .ai/archive/*/state.json 中历次任务的分模型耗时与 Token 总量
+duoflow --stats
 
 # 生成标准 .ai/plan.md 空白模板
 duoflow --init-plan
 ```
+
+### 耗时与 Token 统计口径
+
+- **按实际调用记账**：`state.calls[]` 明细记录每次模型调用（含 `verify-fix`、瞬态重试、Replan 恢复）与本地校验耗时，按实际模型 ID 分账；
+- **四类 Token 分开列**：新输入 `input_tokens`、缓存命中 `cache_read_tokens`、输出 `output_tokens`、思考 `thinking_tokens`，避免把缓存命中混入新输入误判成本；
+- **三处呈现**：终端每步收尾单行 + 结束时 Unicode 看板表；`.ai/summary.md` 与 `docs/dev-reports/` 正式报告附录的确定性 Markdown 表格；`duoflow --status` / `duoflow --stats` 随时回查（旧版 `state.json` 无 `calls[]` 时自动从 `steps` 兼容折算）。
 
 ---
 
@@ -235,6 +246,8 @@ duoflow --init-plan
 | `--from-plan` | - | 从已有 `.ai/plan.md` 启动全自动闭环 |
 | `--task "<text>"` | - | 从一句话需求启动（Neo 自动先写 `.ai/plan.md`） |
 | `--resume` | - | 从 `.ai/state.json` 断点续跑 |
+| `--status` | - | 输出当前进度 JSON 与已跑步骤/分模型耗时 Token 看板 |
+| `--stats` | - | 扫描 `.ai/archive/*/state.json` 汇总历次任务分模型耗时与 Token |
 | `--spawn` | `false` | 通过 `orca terminal create` 在当前 Worktree 开托管终端异步运行 |
 | `--neo-model <id>` | `gemini-4-neon-high` | 规划、重规划与审计模型 |
 | `--coder-model <id>` | `opencode-go/deepseek-v4.1-flash` | 细化、编码、自审、修复与报告提炼模型 |
@@ -270,13 +283,14 @@ duoflow/
 │   ├── git-guard.mjs         # WIP checkpoint、增量 diff 提取、安全回滚与 soft reset
 │   ├── archive.mjs           # Slug 推导、旧热态清理、.ai/archive/ 归档与正式报告发布
 │   ├── activity-reporter.mjs # 高信噪比终端进度聚合器（合并连续同文件编辑与只读探索）
+│   ├── stats.mjs             # 调用账本、分步骤/分模型统计、CJK 对齐看板表与 --stats 归档汇总
 │   └── runners/
 │       ├── agy.mjs           # 封装 agy.exe（stream-json 实时流式输出、无 BOM --json-schema、-p、-i）
 │       ├── opencode.mjs      # 直调原生 opencode.exe（关 stdin 防挂起、NDJSON 实时解析）
 │       └── orca.mjs          # 封装 orca worktree 侧边栏徽章、Tab 标题同步与托管终端创建
 ├── skill/duoflow/SKILL.md    # Orca GUI /duoflow 交接技能
 ├── scripts/install-skill.mjs # 安装全局技能脚本
-├── test/duoflow.test.mjs     # 17 项全路径单元测试（node:test，零外部依赖）
+├── test/duoflow.test.mjs     # 23 项全路径单元测试（node:test，零外部依赖）
 └── LICENSE                   # MIT License
 ```
 
